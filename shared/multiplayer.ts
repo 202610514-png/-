@@ -1,4 +1,5 @@
 export type RoomMode = 'coop' | 'custom';
+export type RoomTeam = 0 | 1 | 2; // 0 = Blue, 1 = Red, 2 = Spectator
 export type RoomPhase = 'lobby' | 'sel' | 'load' | 'play' | 'end';
 
 export interface RuneProfileNet {
@@ -12,8 +13,8 @@ export interface RuneProfileNet {
 export interface RoomPlayer {
   clientId: string;
   name: string;
-  team: 0 | 1;
-  roleIdx: number;
+  team: RoomTeam;
+  roleIdx: number; // 0..4 for Blue/Red, -1 for Spectator
   ready: boolean;
   connected: boolean;
 }
@@ -42,6 +43,7 @@ export interface RoomState {
   roomId: string;
   hostId: string;
   mode: RoomMode;
+  fillAi: boolean;
   phase: RoomPhase;
   players: RoomPlayer[];
   draftSlots: [DraftSlotState[], DraftSlotState[]] | null;
@@ -52,6 +54,22 @@ export interface RoomState {
   dragonEl: string;
   chat: RoomChatMsg[];
   matchSeq: number;
+}
+
+export interface QuickQueuePlayer {
+  clientId: string;
+  name: string;
+  mode: RoomMode;
+  roleIdx: number;
+  joinedAt: number;
+}
+
+export interface QuickQueueState {
+  queued: boolean;
+  mode: RoomMode;
+  players: QuickQueuePlayer[];
+  elapsedSec: number;
+  statusText: string;
 }
 
 export type NetPlayerInput =
@@ -296,17 +314,21 @@ export type NetGameEvent =
   | { kind: 'float'; x: number; z: number; text: string; color: string; targetSlot?: string }
   | { kind: 'shopResult'; targetSlot: string; ok: boolean; msg?: string };
 
-export const MAX_ROOM_PLAYERS = 5;
+export const MAX_ROOM_PLAYERS = 10;
+export const MAX_SPECTATORS = 4;
 
 export type ClientToServerMsg =
   | { type: 'hello'; clientId: string; name: string }
   | { type: 'ping'; t: number }
-  | { type: 'room:create'; name: string; mode: RoomMode; roleIdx?: number; roomId?: string }
+  | { type: 'room:create'; name: string; mode: RoomMode; roleIdx?: number; team?: RoomTeam; roomId?: string }
   | { type: 'room:join'; roomId: string; name: string }
   | { type: 'room:leave' }
   | { type: 'room:setName'; name: string }
   | { type: 'room:setMode'; mode: RoomMode }
-  | { type: 'room:selectSlot'; team: 0 | 1; roleIdx: number }
+  | { type: 'room:toggleFillAi' }
+  | { type: 'room:balanceTeams' }
+  | { type: 'room:kickPlayer'; targetClientId: string }
+  | { type: 'room:selectSlot'; team: RoomTeam; roleIdx: number }
   | { type: 'room:toggleReady' }
   | { type: 'room:chat'; text: string }
   | { type: 'room:startDraft' }

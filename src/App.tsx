@@ -39,16 +39,17 @@ import type {
   NetGameEvent,
   NetMatchSnapshot,
   NetPlayerInput,
+  QuickQueueState,
   RoomMode,
   RoomState,
+  RoomTeam,
 } from '../shared/multiplayer';
 import {
   AetheriaNetClient,
   buildRoomInviteUrl,
   extractRoomCodeFromInput,
   getRoomCodeFromUrl,
-  getSharedAppOrigin,
-  isDevPreviewOrigin,
+  MAX_SPECTATORS,
   NetConnectionStatus,
   syncRoomCodeToUrl,
 } from './game/netClient';
@@ -94,6 +95,7 @@ interface LoadingMatchData {
   redCards: LoadingCardData[];
   tip: string;
   netRole?: 'solo' | 'host' | 'guest';
+  spectator?: boolean;
   dragonEl?: DragonElement;
   humanSlots?: string[];
   slotNames?: Record<string, string>;
@@ -399,11 +401,9 @@ export default function App() {
   const netClientRef = useRef<AetheriaNetClient | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const [netStatus, setNetStatus] = useState<NetConnectionStatus>('connecting');
-  const [appBaseUrl, setAppBaseUrl] = useState(() =>
+  const [appBaseUrl] = useState(() =>
     typeof window !== 'undefined' ? window.location.origin : '',
   );
-  const [sharedAppOrigin, setSharedAppOrigin] = useState(() => getSharedAppOrigin());
-  const onDevPreview = useMemo(() => isDevPreviewOrigin(), []);
   const [nickName, setNickName] = useState(() => {
     try {
       const saved = localStorage.getItem('aetheria_nick');
@@ -415,21 +415,23 @@ export default function App() {
   });
   const [lobbyTab, setLobbyTab] = useState<'solo' | 'online'>('solo');
   const [joinCodeInput, setJoinCodeInput] = useState('');
-  const [createMode, setCreateMode] = useState<RoomMode>('coop');
+  const [customRoomCodeInput, setCustomRoomCodeInput] = useState('');
+  const [createMode, setCreateMode] = useState<RoomMode>('custom');
+  const [createTeam, setCreateTeam] = useState<RoomTeam>(0);
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [roomError, setRoomError] = useState('');
+  const [peerCount, setPeerCount] = useState(0);
+  const [quickQueue, setQuickQueue] = useState<QuickQueueState>({
+    queued: false,
+    mode: 'coop',
+    players: [],
+    elapsedSec: 0,
+    statusText: '',
+  });
   const [copiedInvite, setCopiedInvite] = useState(false);
   const [htmlSaveStatus, setHtmlSaveStatus] = useState<'idle' | 'saving' | 'done' | 'error'>('idle');
-  const isFileMode = typeof window !== 'undefined' && window.location.protocol === 'file:';
-  const [customServerInput, setCustomServerInput] = useState(() => {
-    try {
-      return localStorage.getItem('aetheria_server_url') || 'http://localhost:3000';
-    } catch {
-      return 'http://localhost:3000';
-    }
-  });
 
-  // Keep refs for callbacks inside engine & WS
+  // Keep refs for callbacks inside engine & P2P net client
   const shopOpenRef = useRef(shopOpen);
   shopOpenRef.current = shopOpen;
   const pausedRef = useRef(paused);
@@ -450,6 +452,7 @@ export default function App() {
     () => roomState?.players.find(p => p.clientId === clientIdRef.current) ?? null,
     [roomState],
   );
+  const isSpectatorRole = myRoomPlayer?.team === 2;
   const inviteUrl = useMemo(() => {
     if (!roomState) return '';
     return buildRoomInviteUrl(appBaseUrl, roomState.roomId);
@@ -610,6 +613,10 @@ export default function App() {
         }
       },
       onToggleShop: () => {
+        if (engineRef.current?.isSpectator) {
+          setShopOpen(false);
+          return;
+        }
         setShopOpen(prev => !prev);
       },
       onPauseToggle: () => {
@@ -829,6 +836,7 @@ export default function App() {
       allySkins: resolved.allySkins,
       enemySkins: resolved.enemySkins,
       netRole: resolved.netRole ?? 'solo',
+      spectator: resolved.spectator ?? false,
       dragonEl: resolved.dragonEl,
       humanSlots: resolved.humanSlots,
       slotNames: resolved.slotNames,
@@ -851,8 +859,9 @@ export default function App() {
     if (!draftSlots) return null;
     const myId = clientIdRef.current;
     const me = room.players.find(p => p.clientId === myId) ?? room.players[0];
-    const pTeam: 0 | 1 = me ? me.team : 0;
-    const myRole = me ? me.roleIdx : 1;
+    const isSpec = me?.team === 2;
+    const pTeam: 0 | 1 = me?.team === 1 ? 1 : 0;
+    const myRole = me && me.roleIdx >= 0 ? me.roleIdx : 1;
 
     type SlotArr = NonNullable<RoomState['draftSlots']>[0];
     const slotsByRole = (teamSlots: SlotArr) =>
@@ -883,7 +892,7 @@ export default function App() {
       team: s.team,
       slotIdx: s.slotIdx,
       roleIdx: s.roleIdx,
-      isPlayer: s.clientId === myId,
+      isPlayer: !isSpec && s.clientId === myId,
       summonerName: s.summonerName,
       champIdx: s.champIdx ?? 0,
       skinIdx: s.skinIdx ?? 0,
@@ -907,6 +916,7 @@ export default function App() {
       redCards: t1ByRole.map((s, idx) => toCard(s, idx)),
       tip: LOAD_TIPS[room.matchSeq % LOAD_TIPS.length],
       netRole: room.hostId === myId ? 'host' : 'guest',
+      spectator: isSpec,
       dragonEl: (room.dragonEl as DragonElement) || 'infernal',
       humanSlots,
       slotNames,
@@ -921,29 +931,8 @@ export default function App() {
     };
   };
 
-  // WebSocket client + /api/config + URL ?room= invite auto-join + auto-reconnect
+  // Trystero serverless P2P client + URL ?room= invite auto-join + Multi-Queue
   useEffect(() => {
-    if (typeof window !== 'undefined' && window.location.protocol !== 'file:') {
-      fetch('/api/config')
-        .then(r => (r.ok ? r.json() : null))
-        .then(data => {
-          if (data?.sharedAppUrl && typeof data.sharedAppUrl === 'string' && !data.sharedAppUrl.includes('ais-dev-')) {
-            setSharedAppOrigin(data.sharedAppUrl);
-          }
-          const curOrigin = typeof window !== 'undefined' ? window.location.origin : '';
-          if (
-            !curOrigin &&
-            data?.appUrl &&
-            typeof data.appUrl === 'string' &&
-            !data.appUrl.includes('MY_APP_URL') &&
-            !data.appUrl.includes('ais-dev-')
-          ) {
-            setAppBaseUrl(data.appUrl);
-          }
-        })
-        .catch(() => {});
-    }
-
     const inviteCode = getRoomCodeFromUrl();
     if (inviteCode) {
       setJoinCodeInput(inviteCode);
@@ -957,12 +946,19 @@ export default function App() {
         setNetStatus(status);
         setWsConnected(status === 'connected');
       },
+      onPeerCountChange: count => {
+        setPeerCount(count);
+      },
+      onQuickQueueChange: q => {
+        setQuickQueue(q);
+      },
       onRoomError: message => {
         setRoomError(message);
         window.setTimeout(() => setRoomError(''), 9000);
       },
       onRoomLeft: () => {
         setRoomState(null);
+        setPeerCount(0);
         syncRoomCodeToUrl(null);
         if (screenRef.current === 'sel' || screenRef.current === 'load') {
           setScreen('lobby');
@@ -977,9 +973,10 @@ export default function App() {
 
         const myId = clientIdRef.current;
         const me = r.players.find(p => p.clientId === myId);
+        const isSpec = me?.team === 2;
         if (me) {
-          setPlayerTeam(me.team);
-          setLane(me.roleIdx);
+          setPlayerTeam(me.team === 1 ? 1 : 0);
+          if (me.roleIdx >= 0) setLane(me.roleIdx);
         }
 
         if (r.phase === 'lobby') {
@@ -1002,7 +999,7 @@ export default function App() {
               team: 0,
               slotIdx: s.slotIdx,
               roleIdx: s.roleIdx,
-              isPlayer: s.clientId === myId,
+              isPlayer: !isSpec && s.clientId === myId,
               summonerName: s.summonerName,
               champIdx: s.champIdx,
               skinIdx: s.skinIdx,
@@ -1013,7 +1010,7 @@ export default function App() {
               team: 1,
               slotIdx: s.slotIdx,
               roleIdx: s.roleIdx,
-              isPlayer: s.clientId === myId,
+              isPlayer: !isSpec && s.clientId === myId,
               summonerName: s.summonerName,
               champIdx: s.champIdx,
               skinIdx: s.skinIdx,
@@ -1025,13 +1022,17 @@ export default function App() {
           setDraftPhase(r.draftPhase);
           setFinalPrep(r.finalPrep);
           setSelTimer(r.timer);
-          const myTeam = me?.team ?? 0;
-          const mySlot = converted[myTeam].find(s => s.isPlayer);
-          if (mySlot) {
-            setPlayerLocked(mySlot.locked);
-            if (mySlot.champIdx !== null) setSelChamp(mySlot.champIdx);
-            setSelSkin(mySlot.skinIdx);
-            setSpells([...mySlot.spells] as [number, number]);
+          if (isSpec) {
+            setPlayerLocked(false);
+          } else {
+            const myTeam = me?.team === 1 ? 1 : 0;
+            const mySlot = converted[myTeam].find(s => s.isPlayer);
+            if (mySlot) {
+              setPlayerLocked(mySlot.locked);
+              if (mySlot.champIdx !== null) setSelChamp(mySlot.champIdx);
+              setSelSkin(mySlot.skinIdx);
+              setSpells([...mySlot.spells] as [number, number]);
+            }
           }
           if (screenRef.current !== 'sel') {
             setSpellPickerSlot(null);
@@ -1510,10 +1511,10 @@ export default function App() {
       {/* Floating Health Bars & Damage Numbers */}
       <div ref={barsRef} className="pointer-events-none fixed inset-0 overflow-hidden" />
 
-      {/* Auto-reconnect banner when an online match/room connection briefly drops */}
+      {/* Auto-reconnect banner when an online P2P room connection briefly drops */}
       {roomState && netStatus === 'reconnecting' && screen !== 'title' && (
         <div className="pointer-events-none fixed top-14 right-4 z-50 border border-[#f59e0b]/70 bg-[#1c1306e8] px-3 py-1.5 text-xs font-semibold text-[#fde68a] shadow-lg">
-          서버 연결이 잠시 끊어졌습니다 · 자동 재연결 중…
+          P2P 네트워크 재연결 중…
         </div>
       )}
 
@@ -1523,8 +1524,13 @@ export default function App() {
           <>
         {/* Top Scoreboard + Elemental Dragon Tracker */}
         <div className="pointer-events-auto absolute top-2 left-1/2 -translate-x-1/2 flex items-center gap-3.5 bg-[#070f1ce6] border border-[#3c3223] px-4 py-1.5 text-[14px] tabular-nums">
+          {hud?.isSpectator && (
+            <span className="border border-[#a855f7]/60 bg-[#23103a] px-2 py-0.5 text-[10px] font-bold text-[#e9d5ff]">
+              👁 관전
+            </span>
+          )}
           <span className="flex items-center gap-1">
-            {hud?.playerTeam === 0 && (
+            {!hud?.isSpectator && hud?.playerTeam === 0 && (
               <span className="text-[10px] font-bold text-[#c8aa6e]">아군</span>
             )}
             <b className="text-[#60a5fa]">{hud?.score[0] ?? 0}</b>
@@ -1532,7 +1538,7 @@ export default function App() {
           <span className="text-[#94a3b8]">:</span>
           <span className="flex items-center gap-1">
             <b className="text-[#f87171]">{hud?.score[1] ?? 0}</b>
-            {hud?.playerTeam === 1 && (
+            {!hud?.isSpectator && hud?.playerTeam === 1 && (
               <span className="text-[10px] font-bold text-[#c8aa6e]">아군</span>
             )}
           </span>
@@ -1540,14 +1546,18 @@ export default function App() {
           <span>
             {hud ? `${(hud.t / 60) | 0}:${String((hud.t | 0) % 60).padStart(2, '0')}` : '0:00'}
           </span>
-          <span className="text-[#64748b]">·</span>
-          <span>
-            {hud?.kills ?? 0} / {hud?.deaths ?? 0}
-          </span>
-          <span className="text-[#64748b]">·</span>
-          <span>
-            CS <b>{hud?.cs ?? 0}</b>
-          </span>
+          {!hud?.isSpectator && (
+            <>
+              <span className="text-[#64748b]">·</span>
+              <span>
+                {hud?.kills ?? 0} / {hud?.deaths ?? 0}
+              </span>
+              <span className="text-[#64748b]">·</span>
+              <span>
+                CS <b>{hud?.cs ?? 0}</b>
+              </span>
+            </>
+          )}
           {hud?.dragonInfo && (
             <>
               <span className="text-[#64748b]">·</span>
@@ -1946,6 +1956,7 @@ export default function App() {
         )}
 
         {/* Recall / Respawn / Champion Buff Status */}
+        {!hud?.isSpectator && (
         <div
           className={`absolute left-1/2 -translate-x-1/2 flex flex-col items-center gap-1 transition-all ${
             hud?.killBanner ? 'top-28' : 'top-14'
@@ -2382,8 +2393,56 @@ export default function App() {
             </div>
           )}
         </div>
+        )}
 
-        {/* Unified LoL-Style Bottom HUD (Stats + Portrait + Passive [P] + QWER + DF + HP/MP + Items/Gold) */}
+        {/* Unified LoL-Style Bottom HUD OR Spectator Control Bar */}
+        {hud?.isSpectator ? (
+          <div className="pointer-events-auto absolute bottom-2 left-1/2 -translate-x-1/2 lg:-translate-x-[55%] flex flex-col items-center gap-1.5 border border-[#7c3aed]/70 bg-[#070f1cf5] px-4 py-2.5 shadow-[0_4px_24px_rgba(0,0,0,0.9)]">
+            <div className="flex flex-wrap items-center justify-center gap-3 text-xs">
+              <span className="border border-[#a855f7]/60 bg-[#23103a] px-2 py-0.5 font-bold text-[#e9d5ff]">
+                👁 관전 시점
+              </span>
+              <span className="font-bold text-[#f0e6d2]">
+                {hud.spectateTargetName ? `대상: ${hud.spectateTargetName}` : '자유 시점'}
+              </span>
+              <span className="text-[11px] text-[#94a3b8]">
+                [1~5] 블루 · [6~0] 레드 · [Space] 시점 이동 · [Y] 추적 · [Tab] 현황판
+              </span>
+            </div>
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {([0, 1] as const).map(tIdx => (
+                <div key={tIdx} className="flex items-center gap-1">
+                  {(hud.roster || [])
+                    .filter(r => r.team === tIdx)
+                    .sort((a, b) => a.roleIdx - b.roleIdx)
+                    .map((entry, idx) => {
+                      const slotNum = tIdx * 5 + idx;
+                      const keyLabel = slotNum === 9 ? '0' : String(slotNum + 1);
+                      const isTarget = hud.spectateTargetName === entry.champName;
+                      return (
+                        <button
+                          key={`spec-${tIdx}-${idx}`}
+                          type="button"
+                          onClick={() => engineRef.current?.spectateChampion(slotNum)}
+                          title={`[${keyLabel}] ${entry.champName} (${entry.playerName})`}
+                          className={`flex items-center gap-1 border px-2 py-1 text-[11px] cursor-pointer ${
+                            isTarget
+                              ? 'border-[#c8aa6e] bg-[#2a210d] font-bold text-[#fde68a]'
+                              : tIdx === 0
+                                ? 'border-[#25496b] bg-[#091828] text-[#93c5fd] hover:border-[#60a5fa]'
+                                : 'border-[#5c232d] bg-[#1a0a0f] text-[#fca5a5] hover:border-[#f87171]'
+                          } ${!entry.alive ? 'opacity-50' : ''}`}
+                        >
+                          <span className="text-[9px] text-[#94a3b8] tabular-nums">{keyLabel}</span>
+                          <span>{entry.champName}</span>
+                        </button>
+                      );
+                    })}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : (
         <div className="pointer-events-auto absolute bottom-2 left-1/2 -translate-x-1/2 lg:-translate-x-[55%] flex items-end">
           {/* Left Champion Stats + Circular Portrait */}
           <div className="relative z-10 flex items-center border border-[#5a4a2c] bg-[#06111df2] py-1.5 pl-2.5 pr-1 shadow-[0_4px_20px_rgba(0,0,0,0.85)]">
@@ -2835,9 +2894,11 @@ export default function App() {
             </button>
           </div>
         </div>
+        )}
 
         {/* Minimap Quick Action Buttons: Thumbs-Up Emote (T) & Camera Lock (Y) */}
         <div className="pointer-events-auto absolute bottom-2 right-[190px] flex flex-col gap-1.5">
+          {!hud?.isSpectator && (
           <button
             type="button"
             onClick={() => engineRef.current?.triggerEmote()}
@@ -2846,6 +2907,7 @@ export default function App() {
           >
             👍
           </button>
+          )}
           <button
             type="button"
             onClick={() => engineRef.current?.toggleCamLock()}
@@ -3455,7 +3517,8 @@ export default function App() {
             ) : (
               <div className="flex items-center gap-3 text-xs">
                 <span className="text-[#7dd3fc] tabular-nums">
-                  참가자 {roomState.players.length}/5
+                  전투 {roomState.players.filter(p => p.team !== 2).length}/10 · 관전{' '}
+                  {roomState.players.filter(p => p.team === 2).length}/{MAX_SPECTATORS}
                 </span>
                 <button
                   type="button"
@@ -3633,11 +3696,11 @@ export default function App() {
               </footer>
             </>
           ) : !roomState ? (
-            /* ONLINE CREATE OR JOIN ROOM SCREEN */
+            /* ONLINE MULTI-QUEUE + OVERWATCH-STYLE CUSTOM ROOM LOBBY */
             <>
-              <div className="flex flex-1 flex-col items-center justify-center px-6 py-5 overflow-y-auto">
-                <div className="w-full max-w-4xl space-y-4">
-                  {/* Summoner Nickname & Connection Bar */}
+              <div className="flex flex-1 flex-col items-center justify-center px-6 py-4 overflow-y-auto">
+                <div className="w-full max-w-5xl space-y-4">
+                  {/* Summoner Nickname & Trystero P2P Connection Bar */}
                   <div className="flex flex-wrap items-center justify-between gap-3 border border-[#3c3223] bg-[#07111ce6] px-5 py-3">
                     <div className="flex items-center gap-3">
                       <label className="text-xs font-bold text-[#c8aa6e]" htmlFor="online-nick">
@@ -3672,72 +3735,120 @@ export default function App() {
                         }
                       >
                         {wsConnected
-                          ? '온라인 서버 연결됨'
+                          ? 'Trystero P2P 네트워크 준비됨 (Vercel 서버리스 WebRTC)'
                           : netStatus === 'reconnecting'
-                            ? '재연결 시도 중…'
+                            ? 'P2P 재연결 시도 중…'
                             : netStatus === 'disconnected'
-                              ? '서버 미연결 (오프라인)'
-                              : '서버에 연결 중…'}
+                              ? '네트워크 오프라인'
+                              : 'P2P 시그널링 연결 중…'}
                       </span>
                     </div>
                   </div>
 
-                  {isFileMode ? (
-                    <div className="space-y-2 border border-[#38bdf8]/50 bg-[#071928f0] px-4 py-3 text-xs text-[#cbd5e1]">
-                      <div className="font-bold text-[#7dd3fc]">
-                        로컬 HTML 파일 모드 — 친구와 같이 플레이하려면 서버 연결이 필요합니다
-                      </div>
-                      <p className="leading-relaxed text-[#94a3b8]">
-                        HTML 파일 단독으로는 <b className="text-[#f0e6d2]">혼자 플레이(AI 대전)</b>만 오프라인 실행됩니다. 친구와 함께하려면{' '}
-                        <b className="text-[#f0e6d2]">1) AI Studio 공유 웹 링크</b>로 함께 접속하거나,{' '}
-                        <b className="text-[#f0e6d2]">2) 호스트 PC에서 node server.js 실행</b> 후 아래에 서버 주소를 입력해 연결하세요.
-                      </p>
-                      <form
-                        onSubmit={e => {
-                          e.preventDefault();
-                          netClientRef.current?.setCustomServerUrl(customServerInput);
-                        }}
-                        className="flex flex-wrap items-center gap-2 pt-1"
-                      >
-                        <input
-                          value={customServerInput}
-                          onChange={e => setCustomServerInput(e.target.value)}
-                          placeholder="예: http://localhost:3000 또는 http://192.168.0.10:3000"
-                          className="flex-1 min-w-[220px] border border-[#33465a] bg-[#050d17] px-3 py-1.5 text-xs text-[#f0e6d2] outline-none focus:border-[#38bdf8]"
-                        />
-                        <button
-                          type="submit"
-                          className="border border-[#38bdf8] bg-[#0e394a] px-3.5 py-1.5 text-xs font-bold text-[#f0e6d2] hover:bg-[#165269] cursor-pointer"
-                        >
-                          서버 연결
-                        </button>
-                      </form>
-                    </div>
-                  ) : (
-                    <div className="border border-[#23394d] bg-[#06121ee6] px-4 py-2.5 text-xs text-[#cbd5e1] leading-relaxed">
-                      <span className="font-bold text-[#7dd3fc]">친구와 함께 플레이하는 순서:</span>{' '}
-                      ① 우측 상단 <b className="text-[#f0e6d2]">공유(Share)</b>로 앱을 공유한 뒤, 본인과 친구 모두{' '}
-                      <b className="text-[#f0e6d2]">같은 공유 주소</b>로 접속 → ② 한 명이 <b className="text-[#f0e6d2]">방 만들기</b> 클릭 후{' '}
-                      <b className="text-[#f0e6d2]">초대 링크/방 코드</b> 전송 → ③ 친구가 링크를 열거나 코드를 입력해 입장 (최대 5명)
-                    </div>
-                  )}
+                  <div className="border border-[#23394d] bg-[#06121ee6] px-4 py-2 text-xs text-[#cbd5e1] leading-relaxed">
+                    <span className="font-bold text-[#7dd3fc]">서버리스 멀티플레이 (Trystero WebRTC):</span>{' '}
+                    Vercel 배포 링크·공유 주소·로컬 HTML 어디서든 <b className="text-[#f0e6d2]">빠른 멀티 큐</b>로 자동 매칭하거나,{' '}
+                    <b className="text-[#f0e6d2]">방 코드</b>로 입장해 <b className="text-[#60a5fa]">블루</b> ·{' '}
+                    <b className="text-[#f87171]">레드</b> · <b className="text-[#c084fc]">관전</b> 중 원하는 자리를 고르세요.
+                  </div>
 
-                  {onDevPreview && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 border border-[#f59e0b]/70 bg-[#271b07] px-4 py-2.5 text-xs text-[#fde68a]">
-                      <div className="leading-relaxed">
-                        <span className="font-bold text-[#fbbf24]">현재 개발 미리보기(ais-dev) 화면입니다.</span>{' '}
-                        여기서 만든 방은 친구들의 공유 앱(ais-pre) 서버에 보이지 않습니다. 오른쪽 버튼으로 공유 앱을 열어 방을 만들어 주세요.
+                  {/* Open-Source Trystero Multi-Queue Panel */}
+                  <div className="border border-[#0e8aa6]/60 bg-[#061724f0] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <h3 className="text-sm font-bold text-[#7dd3fc]">빠른 멀티 큐 (자동 매칭)</h3>
+                          <span className="border border-[#0e8aa6]/50 bg-[#082436] px-2 py-0.5 text-[10px] font-bold text-[#bae6fd]">
+                            trystero P2P
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] text-[#94a3b8]">
+                          대기열에 참가한 다른 플레이어를 자동으로 찾아 방을 생성하고 연결합니다.
+                        </p>
                       </div>
-                      <a
-                        href={sharedAppOrigin || '#'}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="shrink-0 border border-[#fbbf24] bg-[#451a03] px-3 py-1.5 text-xs font-bold text-[#fef3c7] hover:bg-[#78350f]"
-                      >
-                        공유 앱(ais-pre) 새 창 열기 ↗
-                      </a>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="flex items-center border border-[#24394c] bg-[#040c14] p-0.5 text-[11px]">
+                          <button
+                            type="button"
+                            disabled={quickQueue.queued}
+                            onClick={() => setCreateMode('coop')}
+                            className={`px-2.5 py-1 cursor-pointer disabled:opacity-60 ${
+                              createMode === 'coop' ? 'bg-[#0e394a] font-bold text-[#7dd3fc]' : 'text-[#94a3b8]'
+                            }`}
+                          >
+                            협동전 (vs AI)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={quickQueue.queued}
+                            onClick={() => setCreateMode('custom')}
+                            className={`px-2.5 py-1 cursor-pointer disabled:opacity-60 ${
+                              createMode === 'custom' ? 'bg-[#2a220d] font-bold text-[#fde68a]' : 'text-[#94a3b8]'
+                            }`}
+                          >
+                            커스텀 5v5
+                          </button>
+                        </div>
+
+                        {quickQueue.queued ? (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => netClientRef.current?.startQueueNow()}
+                              className="border border-[#10b981] bg-[#064e3b] px-3 py-1.5 text-xs font-bold text-[#bbf7d0] hover:bg-[#065f46] cursor-pointer"
+                            >
+                              현재 인원으로 바로 시작
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => netClientRef.current?.leaveQuickQueue()}
+                              className="border border-[#f87171]/70 bg-[#2b0f14] px-3 py-1.5 text-xs font-bold text-[#fecaca] hover:bg-[#45141c] cursor-pointer"
+                            >
+                              대기 취소
+                            </button>
+                          </>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRoomError('');
+                              netClientRef.current?.joinQuickQueue(createMode, lane);
+                            }}
+                            className="border-2 border-[#38bdf8] bg-gradient-to-r from-[#0e394a] to-[#0b2333] px-5 py-1.5 text-xs font-bold text-[#f0e6d2] hover:border-[#bae6fd] cursor-pointer"
+                          >
+                            빠른 멀티 큐 시작
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  )}
+
+                    {quickQueue.queued && (
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-[#163145] pt-2.5 text-xs">
+                        <div className="flex items-center gap-2 text-[#7dd3fc] tabular-nums">
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-[#38bdf8]" />
+                          <span className="font-bold">
+                            0:{String(quickQueue.elapsedSec).padStart(2, '0')}
+                          </span>
+                          <span>· {quickQueue.statusText}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {quickQueue.players.map(qp => (
+                            <span
+                              key={qp.clientId}
+                              className={`border px-2 py-0.5 text-[11px] ${
+                                qp.clientId === clientIdRef.current
+                                  ? 'border-[#c8aa6e] bg-[#241e0d] text-[#fde68a]'
+                                  : 'border-[#25496b] bg-[#0a1d2e] text-[#cbd5e1]'
+                              }`}
+                            >
+                              {qp.name} ({ROLE_DEFS[qp.roleIdx]?.name ?? '미드'})
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                  </div>
 
                   {roomError && (
                     <div className="flex flex-wrap items-center justify-between gap-2 border border-[#f87171]/60 bg-[#2b0f14] px-4 py-2 text-xs font-semibold text-[#fecaca]">
@@ -3747,12 +3858,15 @@ export default function App() {
                           type="button"
                           onClick={() => {
                             const code = extractRoomCode(joinCodeInput);
+                            const safeTeam: RoomTeam =
+                              createMode === 'coop' && createTeam === 1 ? 0 : createTeam;
                             setRoomError('');
                             sendWs({
                               type: 'room:create',
                               name: nickName.trim() || '소환사',
                               mode: createMode,
-                              roleIdx: lane,
+                              team: safeTeam,
+                              roleIdx: safeTeam === 2 ? -1 : lane,
                               roomId: code,
                             });
                           }}
@@ -3765,91 +3879,154 @@ export default function App() {
                   )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                    {/* Create Room Card */}
+                    {/* Overwatch-style Create Custom Room Card */}
                     <div className="flex flex-col justify-between border border-[#3c3223] bg-[#07111ce6] p-5">
                       <div>
-                        <h3 className="text-base font-bold text-[#f0e6d2]">새 온라인 방 만들기</h3>
+                        <h3 className="text-base font-bold text-[#f0e6d2]">사용자 지정 방 만들기 (오버워치식)</h3>
                         <p className="mt-1 text-xs text-[#94a3b8]">
-                          방을 만들면 친구에게 바로 보낼 수 있는 전용 초대 링크가 생성됩니다.
+                          방 코드와 시작 진영(블루 · 레드 · 관전)을 정해 방을 엽니다.
                         </p>
 
-                        <div className="mt-4 space-y-2">
+                        <div className="mt-3 space-y-2">
                           <button
                             type="button"
-                            onClick={() => setCreateMode('coop')}
-                            className={`w-full border p-3 text-left text-xs cursor-pointer ${
-                              createMode === 'coop'
-                                ? 'border-[#38bdf8] bg-[#0b2738] text-[#f0e6d2]'
-                                : 'border-[#1f2e3d] bg-[#0a1420] text-[#94a3b8] hover:border-[#3c4d5e]'
-                            }`}
-                          >
-                            <div className="font-bold text-[#7dd3fc]">협동전 · 친구들과 한 팀 (vs 5 AI)</div>
-                            <div className="mt-0.5 text-[11px] text-[#94a3b8]">
-                              모두 블루 팀에 합류하여 AI 팀과 대결합니다. 빈 자리는 AI가 채웁니다.
-                            </div>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setCreateMode('custom')}
-                            className={`w-full border p-3 text-left text-xs cursor-pointer ${
+                            onClick={() => {
+                              setCreateMode('custom');
+                            }}
+                            className={`w-full border p-2.5 text-left text-xs cursor-pointer ${
                               createMode === 'custom'
                                 ? 'border-[#c8aa6e] bg-[#211c0c] text-[#f0e6d2]'
                                 : 'border-[#1f2e3d] bg-[#0a1420] text-[#94a3b8] hover:border-[#3c4d5e]'
                             }`}
                           >
-                            <div className="font-bold text-[#facc15]">내전 / 커스텀 5v5 (블루 vs 레드)</div>
+                            <div className="font-bold text-[#facc15]">커스텀 5v5 (블루 vs 레드 vs 관전)</div>
                             <div className="mt-0.5 text-[11px] text-[#94a3b8]">
-                              친구끼리 블루/레드 팀을 자유롭게 나누어 대결합니다. 빈 슬롯은 AI가 채웁니다.
+                              방 로비에서 블루·레드·관전석을 자유롭게 오가며 AI 채우기를 끄고 켤 수 있습니다.
+                            </div>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCreateMode('coop');
+                              if (createTeam === 1) setCreateTeam(0);
+                            }}
+                            className={`w-full border p-2.5 text-left text-xs cursor-pointer ${
+                              createMode === 'coop'
+                                ? 'border-[#38bdf8] bg-[#0b2738] text-[#f0e6d2]'
+                                : 'border-[#1f2e3d] bg-[#0a1420] text-[#94a3b8] hover:border-[#3c4d5e]'
+                            }`}
+                          >
+                            <div className="font-bold text-[#7dd3fc]">협동전 · 블루 팀 vs 5 AI</div>
+                            <div className="mt-0.5 text-[11px] text-[#94a3b8]">
+                              플레이어는 블루 팀 또는 관전석에 참가해 AI 팀과 대결합니다.
                             </div>
                           </button>
                         </div>
 
-                        <div className="mt-4">
-                          <div className="mb-1.5 text-[11px] font-semibold text-[#cbd5e1]">내 시작 포지션</div>
-                          <div className="flex flex-wrap gap-1.5">
-                            {ROLE_DEFS.map(r => (
+                        <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <div>
+                            <div className="mb-1 text-[11px] font-semibold text-[#cbd5e1]">방 코드 지정 (선택)</div>
+                            <input
+                              maxLength={10}
+                              value={customRoomCodeInput}
+                              onChange={e => setCustomRoomCodeInput(e.target.value.toUpperCase())}
+                              placeholder="비워두면 자동 6자리"
+                              className="w-full border border-[#33465a] bg-[#050d17] px-2.5 py-1.5 text-xs text-[#f0e6d2] outline-none focus:border-[#38bdf8]"
+                            />
+                          </div>
+                          <div>
+                            <div className="mb-1 text-[11px] font-semibold text-[#cbd5e1]">시작 팀 / 역할</div>
+                            <div className="flex gap-1">
                               <button
-                                key={r.id}
                                 type="button"
-                                onClick={() => setLane(r.idx)}
-                                className={`flex items-center gap-1 border px-2.5 py-1 text-xs cursor-pointer ${
-                                  lane === r.idx
-                                    ? 'border-[#c8aa6e] bg-[#241e0d] text-[#f0e6d2]'
+                                onClick={() => setCreateTeam(0)}
+                                className={`flex-1 border py-1.5 text-[11px] font-bold cursor-pointer ${
+                                  createTeam === 0
+                                    ? 'border-[#38bdf8] bg-[#0c2940] text-[#7dd3fc]'
                                     : 'border-[#1f2e3d] bg-[#0a1420] text-[#94a3b8]'
                                 }`}
                               >
-                                <RoleEmblem roleIdx={r.idx} className="h-3.5 w-3.5" />
-                                <span>{r.name}</span>
+                                블루
                               </button>
-                            ))}
+                              <button
+                                type="button"
+                                disabled={createMode === 'coop'}
+                                onClick={() => setCreateTeam(1)}
+                                className={`flex-1 border py-1.5 text-[11px] font-bold cursor-pointer disabled:opacity-40 ${
+                                  createTeam === 1
+                                    ? 'border-[#f87171] bg-[#361016] text-[#fca5a5]'
+                                    : 'border-[#1f2e3d] bg-[#0a1420] text-[#94a3b8]'
+                                }`}
+                              >
+                                레드
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCreateTeam(2)}
+                                className={`flex-1 border py-1.5 text-[11px] font-bold cursor-pointer ${
+                                  createTeam === 2
+                                    ? 'border-[#a855f7] bg-[#25103d] text-[#e9d5ff]'
+                                    : 'border-[#1f2e3d] bg-[#0a1420] text-[#94a3b8]'
+                                }`}
+                              >
+                                관전
+                              </button>
+                            </div>
                           </div>
                         </div>
+
+                        {createTeam !== 2 && (
+                          <div className="mt-3">
+                            <div className="mb-1 text-[11px] font-semibold text-[#cbd5e1]">내 시작 포지션</div>
+                            <div className="flex flex-wrap gap-1.5">
+                              {ROLE_DEFS.map(r => (
+                                <button
+                                  key={r.id}
+                                  type="button"
+                                  onClick={() => setLane(r.idx)}
+                                  className={`flex items-center gap-1 border px-2.5 py-1 text-xs cursor-pointer ${
+                                    lane === r.idx
+                                      ? 'border-[#c8aa6e] bg-[#241e0d] text-[#f0e6d2]'
+                                      : 'border-[#1f2e3d] bg-[#0a1420] text-[#94a3b8]'
+                                  }`}
+                                >
+                                  <RoleEmblem roleIdx={r.idx} className="h-3.5 w-3.5" />
+                                  <span>{r.name}</span>
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+                        )}
                       </div>
 
                       <button
                         type="button"
-                        disabled={!wsConnected}
                         onClick={() => {
                           setRoomError('');
+                          const code = extractRoomCode(customRoomCodeInput);
+                          const safeTeam: RoomTeam =
+                            createMode === 'coop' && createTeam === 1 ? 0 : createTeam;
                           sendWs({
                             type: 'room:create',
                             name: nickName.trim() || '소환사',
                             mode: createMode,
-                            roleIdx: lane,
+                            team: safeTeam,
+                            roleIdx: safeTeam === 2 ? -1 : lane,
+                            ...(code.length >= 3 ? { roomId: code } : {}),
                           });
                         }}
-                        className="mt-5 h-11 w-full border-2 border-[#38bdf8] bg-gradient-to-r from-[#0e394a] to-[#0b2333] text-sm font-bold text-[#f0e6d2] hover:border-[#bae6fd] disabled:opacity-50 cursor-pointer"
+                        className="mt-4 h-11 w-full border-2 border-[#38bdf8] bg-gradient-to-r from-[#0e394a] to-[#0b2333] text-sm font-bold text-[#f0e6d2] hover:border-[#bae6fd] cursor-pointer"
                       >
-                        방 만들기 및 초대 링크 생성
+                        방 만들기 및 코드 발급
                       </button>
                     </div>
 
                     {/* Join Room Card */}
                     <div className="flex flex-col justify-between border border-[#3c3223] bg-[#07111ce6] p-5">
                       <div>
-                        <h3 className="text-base font-bold text-[#f0e6d2]">초대 링크 / 방 코드로 참가</h3>
+                        <h3 className="text-base font-bold text-[#f0e6d2]">방 코드 / 초대 링크로 입장</h3>
                         <p className="mt-1 text-xs text-[#94a3b8]">
-                          친구가 공유해준 초대 링크를 브라우저에서 바로 열거나, 아래에 링크/방 코드를 붙여넣으세요.
+                          친구가 알려준 방 코드나 초대 URL을 입력해 입장한 뒤 블루 · 레드 · 관전 중 선택하세요.
                         </p>
 
                         <form
@@ -3871,7 +4048,7 @@ export default function App() {
                         >
                           <div>
                             <label className="mb-1.5 block text-[11px] font-semibold text-[#cbd5e1]" htmlFor="join-code">
-                              방 코드 (6자리) 또는 초대 URL
+                              방 코드 (3~10자) 또는 초대 URL
                             </label>
                             <input
                               id="join-code"
@@ -3883,7 +4060,7 @@ export default function App() {
                           </div>
                           <button
                             type="submit"
-                            disabled={!wsConnected || !joinCodeInput.trim()}
+                            disabled={!joinCodeInput.trim()}
                             className="h-11 w-full border-2 border-[#c8aa6e] bg-gradient-to-r from-[#2b2311] to-[#17140a] text-sm font-bold text-[#f0e6d2] hover:brightness-115 disabled:opacity-50 cursor-pointer"
                           >
                             방 입장하기
@@ -3892,23 +4069,23 @@ export default function App() {
                       </div>
 
                       <div className="mt-5 border-t border-[#1e2d3b] pt-3 text-[11px] leading-relaxed text-[#94a3b8]">
-                        • 친구가 초대 링크로 접속하면 자동으로 같은 방에 연결됩니다.
-                        <br />• 참가하지 않은 빈 포지션은 AI 챔피언이 자동으로 채워 5대5 경기가 진행됩니다.
+                        • 이미 게임이 진행 중인 방에 들어가면 자동으로 <b className="text-[#e9d5ff]">관전자</b>로 관전할 수 있습니다.
+                        <br />• 전투 슬롯 최대 10명(블루 5 + 레드 5) 및 관전석 최대 {MAX_SPECTATORS}명 지원
                       </div>
                     </div>
                   </div>
                 </div>
               </div>
               <footer className="flex h-14 items-center justify-center border-t border-[#3c3223] bg-[#010a13]/95 px-6 text-xs text-[#94a3b8]">
-                온라인 멀티플레이 · 실시간 5v5 챔피언 선택 및 협곡 동기화 지원
+                Vercel 서버리스 WebRTC 멀티플레이 (Trystero) · 빠른 멀티 큐 &amp; 오버워치식 커스텀 방 지원
               </footer>
             </>
           ) : (
-            /* INSIDE ONLINE ROOM LOBBY */
+            /* INSIDE OVERWATCH-STYLE CUSTOM ROOM LOBBY */
             <>
               <div className="flex flex-1 flex-col items-center justify-center px-4 py-3 overflow-y-auto">
                 <div className="w-full max-w-6xl space-y-3">
-                  {/* Shareable Invite Link & Room Header Banner */}
+                  {/* Shareable Invite Link & Room Header Banner + Overwatch Host Controls */}
                   <div className="flex flex-wrap items-center justify-between gap-3 border border-[#38bdf8]/50 bg-[#071928f0] px-4 py-2.5">
                     <div className="flex flex-wrap items-center gap-3">
                       <div>
@@ -3920,61 +4097,68 @@ export default function App() {
                       <div className="h-8 w-[1px] bg-[#1e3a52]" />
                       <div className="min-w-0">
                         <div className="text-[10px] font-bold text-[#c8aa6e]">친구 초대 온라인 링크</div>
-                        <div className="max-w-[340px] sm:max-w-[440px] truncate text-xs text-[#e2e8f0] select-all">
+                        <div className="max-w-[260px] sm:max-w-[340px] truncate text-xs text-[#e2e8f0] select-all">
                           {inviteUrl}
                         </div>
                       </div>
                       <button
                         type="button"
                         onClick={handleCopyInvite}
-                        className={`border px-3.5 py-1.5 text-xs font-bold cursor-pointer whitespace-nowrap ${
+                        className={`border px-3 py-1.5 text-xs font-bold cursor-pointer whitespace-nowrap ${
                           copiedInvite
                             ? 'border-[#4ade80] bg-[#064e3b] text-[#bbf7d0]'
                             : 'border-[#38bdf8] bg-[#0e394a] text-[#f0e6d2] hover:bg-[#165269]'
                         }`}
                       >
-                        {copiedInvite ? '✓ 링크 복사 완료!' : '초대 링크 복사'}
+                        {copiedInvite ? '✓ 복사됨!' : '링크 복사'}
                       </button>
+                      <span className="border border-[#10b981]/50 bg-[#052e22] px-2 py-1 text-[11px] font-semibold text-[#6ee7b7] tabular-nums">
+                        P2P 연결 {peerCount}명
+                      </span>
                     </div>
-                    {onDevPreview && (
-                      <div className="w-full border border-[#f59e0b]/60 bg-[#271b07] px-3 py-1.5 text-[11px] text-[#fde68a] flex flex-wrap items-center justify-between gap-2">
-                        <span>
-                          ⚠️ 개발 미리보기(ais-dev)에서 만든 방입니다. 친구들과 같이 하려면{' '}
-                          <span className="font-bold text-[#fbbf24]">공유 앱(ais-pre)</span>에서 방을 새로 만들어 링크를 공유해 주세요.
-                        </span>
-                        <a
-                          href={sharedAppOrigin || '#'}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="border border-[#fbbf24] bg-[#451a03] px-2.5 py-0.5 text-[11px] font-bold text-[#fef3c7] hover:bg-[#78350f]"
-                        >
-                          공유 앱 열기 ↗
-                        </a>
-                      </div>
-                    )}
 
                     <div className="flex flex-wrap items-center gap-2">
                       {isHost && (
-                        <div className="flex items-center border border-[#2c3c4c] bg-[#050d17] p-0.5 text-[11px]">
+                        <>
+                          <div className="flex items-center border border-[#2c3c4c] bg-[#050d17] p-0.5 text-[11px]">
+                            <button
+                              type="button"
+                              onClick={() => sendWs({ type: 'room:setMode', mode: 'coop' })}
+                              className={`px-2 py-1 cursor-pointer ${
+                                roomState.mode === 'coop' ? 'bg-[#0e394a] font-bold text-[#7dd3fc]' : 'text-[#94a3b8]'
+                              }`}
+                            >
+                              협동전
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => sendWs({ type: 'room:setMode', mode: 'custom' })}
+                              className={`px-2 py-1 cursor-pointer ${
+                                roomState.mode === 'custom' ? 'bg-[#2a220d] font-bold text-[#fde68a]' : 'text-[#94a3b8]'
+                              }`}
+                            >
+                              5v5 내전
+                            </button>
+                          </div>
                           <button
                             type="button"
-                            onClick={() => sendWs({ type: 'room:setMode', mode: 'coop' })}
-                            className={`px-2.5 py-1 cursor-pointer ${
-                              roomState.mode === 'coop' ? 'bg-[#0e394a] font-bold text-[#7dd3fc]' : 'text-[#94a3b8]'
+                            onClick={() => sendWs({ type: 'room:toggleFillAi' })}
+                            className={`border px-2.5 py-1 text-[11px] font-bold cursor-pointer ${
+                              roomState.fillAi
+                                ? 'border-[#38bdf8]/70 bg-[#0b2738] text-[#bae6fd]'
+                                : 'border-[#475569] bg-[#0f172a] text-[#94a3b8]'
                             }`}
                           >
-                            협동전 (vs AI)
+                            AI 채우기 {roomState.fillAi ? 'ON' : 'OFF'}
                           </button>
                           <button
                             type="button"
-                            onClick={() => sendWs({ type: 'room:setMode', mode: 'custom' })}
-                            className={`px-2.5 py-1 cursor-pointer ${
-                              roomState.mode === 'custom' ? 'bg-[#2a220d] font-bold text-[#fde68a]' : 'text-[#94a3b8]'
-                            }`}
+                            onClick={() => sendWs({ type: 'room:balanceTeams' })}
+                            className="border border-[#c8aa6e]/70 bg-[#211b0c] px-2.5 py-1 text-[11px] font-bold text-[#fde68a] hover:brightness-115 cursor-pointer"
                           >
-                            내전 (블루 vs 레드)
+                            팀 자동 균형
                           </button>
-                        </div>
+                        </>
                       )}
                       <input
                         maxLength={16}
@@ -3989,7 +4173,7 @@ export default function App() {
                           }
                         }}
                         title="닉네임 변경 후 Enter"
-                        className="w-32 border border-[#33465a] bg-[#050d17] px-2.5 py-1 text-xs text-[#f0e6d2] outline-none focus:border-[#c8aa6e]"
+                        className="w-28 border border-[#33465a] bg-[#050d17] px-2.5 py-1 text-xs text-[#f0e6d2] outline-none focus:border-[#c8aa6e]"
                       />
                     </div>
                   </div>
@@ -4000,7 +4184,7 @@ export default function App() {
                     </div>
                   )}
 
-                  {/* 5v5 Team Role Slots + Room Chat */}
+                  {/* Overwatch 3-Panel Layout: Blue Team (5) · Red Team (5) · Spectators (4) + Chat */}
                   <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
                     <div className="lg:col-span-8 grid grid-cols-1 sm:grid-cols-2 gap-3 border border-[#3c3223] bg-[#07111ce6] p-4">
                       {([0, 1] as const).map(teamIdx => {
@@ -4015,7 +4199,7 @@ export default function App() {
                             >
                               <span>{isBlue ? '블루 팀 (선공)' : '레드 팀 (후공)'}</span>
                               <span className="text-[10px] font-normal text-[#94a3b8]">
-                                {canSelectTeam ? '빈 포지션 클릭해 이동' : 'AI 전용 진영'}
+                                {canSelectTeam ? '빈 슬롯 클릭해 이동' : 'AI 전용 진영'}
                               </span>
                             </div>
                             {ROLE_DEFS.map(r => {
@@ -4026,16 +4210,9 @@ export default function App() {
                               const isSlotHost = occupant?.clientId === roomState.hostId;
                               const clickable = canSelectTeam && !occupant;
                               return (
-                                <button
+                                <div
                                   key={`${teamIdx}-${r.idx}`}
-                                  type="button"
-                                  disabled={!clickable}
-                                  onClick={() => {
-                                    if (clickable) {
-                                      sendWs({ type: 'room:selectSlot', team: teamIdx, roleIdx: r.idx });
-                                    }
-                                  }}
-                                  className={`flex w-full items-center justify-between border px-3 py-2 text-left text-xs transition-colors ${
+                                  className={`flex w-full items-center justify-between border px-2.5 py-2 text-xs transition-colors ${
                                     isMe
                                       ? 'border-[#c8aa6e] bg-[#241e0d] text-[#f0e6d2]'
                                       : occupant
@@ -4043,11 +4220,22 @@ export default function App() {
                                           ? 'border-[#25496b] bg-[#0a1d2e] text-[#e2e8f0]'
                                           : 'border-[#5c232d] bg-[#1c0c11] text-[#e2e8f0]'
                                         : clickable
-                                          ? 'border-[#1d2c3a] bg-[#09131e] text-[#94a3b8] hover:border-[#38bdf8] hover:text-white cursor-pointer'
-                                          : 'border-[#241619] bg-[#100a0c] text-[#64748b] cursor-default'
+                                          ? 'border-[#1d2c3a] bg-[#09131e] text-[#94a3b8] hover:border-[#38bdf8] hover:text-white'
+                                          : 'border-[#241619] bg-[#100a0c] text-[#64748b]'
                                   }`}
                                 >
-                                  <div className="flex items-center gap-2 min-w-0">
+                                  <button
+                                    type="button"
+                                    disabled={!clickable}
+                                    onClick={() => {
+                                      if (clickable) {
+                                        sendWs({ type: 'room:selectSlot', team: teamIdx, roleIdx: r.idx });
+                                      }
+                                    }}
+                                    className={`flex flex-1 items-center gap-2 min-w-0 text-left ${
+                                      clickable ? 'cursor-pointer' : 'cursor-default'
+                                    }`}
+                                  >
                                     <RoleEmblem roleIdx={r.idx} className="h-4 w-4 shrink-0" />
                                     <span className="font-semibold shrink-0">{r.name}</span>
                                     <span className="truncate text-[11px]">
@@ -4055,25 +4243,38 @@ export default function App() {
                                         ? `${occupant.name}${isSlotHost ? ' 👑' : ''}${isMe ? ' (나)' : ''}`
                                         : `${(isBlue ? ALLY_BOT_NAMES : ENEMY_BOT_NAMES)[r.idx]} (AI 대기)`}
                                     </span>
+                                  </button>
+                                  <div className="flex items-center gap-1.5 shrink-0">
+                                    {occupant ? (
+                                      <>
+                                        <span
+                                          className={`border px-1.5 py-0.5 text-[10px] font-bold ${
+                                            isSlotHost
+                                              ? 'border-[#c8aa6e]/70 bg-[#2a210d] text-[#fde68a]'
+                                              : occupant.ready
+                                                ? 'border-[#10b981]/60 bg-[#064e3b] text-[#6ee7b7]'
+                                                : 'border-[#475569] bg-[#0f172a] text-[#94a3b8]'
+                                          }`}
+                                        >
+                                          {isSlotHost ? '방장' : occupant.ready ? '준비 완료' : '대기 중'}
+                                        </span>
+                                        {isHost && !isSlotHost && (
+                                          <button
+                                            type="button"
+                                            onClick={() => sendWs({ type: 'room:kickPlayer', targetClientId: occupant.clientId })}
+                                            className="border border-[#7f1d1d] bg-[#2a0c11] px-1.5 py-0.5 text-[10px] text-[#fca5a5] hover:border-[#f87171] cursor-pointer"
+                                          >
+                                            추방
+                                          </button>
+                                        )}
+                                      </>
+                                    ) : (
+                                      <span className="text-[10px] text-[#64748b]">
+                                        {clickable ? '이동' : 'AI'}
+                                      </span>
+                                    )}
                                   </div>
-                                  {occupant ? (
-                                    <span
-                                      className={`shrink-0 border px-1.5 py-0.5 text-[10px] font-bold ${
-                                        isSlotHost
-                                          ? 'border-[#c8aa6e]/70 bg-[#2a210d] text-[#fde68a]'
-                                          : occupant.ready
-                                            ? 'border-[#10b981]/60 bg-[#064e3b] text-[#6ee7b7]'
-                                            : 'border-[#475569] bg-[#0f172a] text-[#94a3b8]'
-                                      }`}
-                                    >
-                                      {isSlotHost ? '방장' : occupant.ready ? '준비 완료' : '대기 중'}
-                                    </span>
-                                  ) : (
-                                    <span className="shrink-0 text-[10px] text-[#64748b]">
-                                      {clickable ? '선택' : 'AI'}
-                                    </span>
-                                  )}
-                                </button>
+                                </div>
                               );
                             })}
                           </div>
@@ -4081,42 +4282,105 @@ export default function App() {
                       })}
                     </div>
 
-                    {/* Room Chat Box */}
-                    <div className="lg:col-span-4 flex flex-col justify-between border border-[#3c3223] bg-[#060f19e6] p-3">
-                      <div className="mb-2 border-b border-[#1e2d3b] pb-1.5 text-xs font-bold text-[#c8aa6e]">
-                        방 채팅 · 실시간 알림
+                    {/* Right Column: Overwatch Spectator Bench + Room Chat */}
+                    <div className="lg:col-span-4 flex flex-col justify-between gap-3">
+                      <div className="border border-[#581c87]/70 bg-[#0c081ae6] p-3">
+                        <div className="mb-2 flex items-center justify-between border-b border-[#2e1065] pb-1.5">
+                          <span className="text-xs font-bold text-[#e9d5ff]">
+                            👁 관전석 ({roomState.players.filter(p => p.team === 2).length}/{MAX_SPECTATORS})
+                          </span>
+                          {myRoomPlayer?.team !== 2 ? (
+                            <button
+                              type="button"
+                              onClick={() => sendWs({ type: 'room:selectSlot', team: 2, roleIdx: -1 })}
+                              className="border border-[#a855f7]/80 bg-[#2e1065] px-2.5 py-0.5 text-[11px] font-bold text-[#f3e8ff] hover:bg-[#4c1d95] cursor-pointer"
+                            >
+                              관전석으로 이동
+                            </button>
+                          ) : (
+                            <span className="text-[10px] font-bold text-[#c084fc]">관전 참여 중</span>
+                          )}
+                        </div>
+                        <div className="space-y-1">
+                          {Array.from({ length: MAX_SPECTATORS }).map((_, idx) => {
+                            const spectators = roomState.players.filter(p => p.team === 2);
+                            const spec = spectators[idx];
+                            const isMe = spec?.clientId === clientIdRef.current;
+                            const isSpecHost = spec?.clientId === roomState.hostId;
+                            return (
+                              <div
+                                key={`spec-seat-${idx}`}
+                                className={`flex items-center justify-between border px-2.5 py-1.5 text-xs ${
+                                  isMe
+                                    ? 'border-[#c084fc] bg-[#24113d] text-[#f3e8ff]'
+                                    : spec
+                                      ? 'border-[#3b1c63] bg-[#140b24] text-[#e2e8f0]'
+                                      : 'border-[#1f1633] bg-[#080512] text-[#64748b]'
+                                }`}
+                              >
+                                <span className="truncate">
+                                  {spec
+                                    ? `👁 ${spec.name}${isSpecHost ? ' 👑' : ''}${isMe ? ' (나)' : ''}`
+                                    : `빈 관전석 ${idx + 1}`}
+                                </span>
+                                {spec && (
+                                  <div className="flex items-center gap-1 shrink-0">
+                                    <span className="border border-[#a855f7]/50 bg-[#1e0b36] px-1.5 py-0.5 text-[10px] font-bold text-[#d8b4fe]">
+                                      {isSpecHost ? '방장 · 관전' : spec.ready ? '관전 준비' : '관전'}
+                                    </span>
+                                    {isHost && !isSpecHost && (
+                                      <button
+                                        type="button"
+                                        onClick={() => sendWs({ type: 'room:kickPlayer', targetClientId: spec.clientId })}
+                                        className="border border-[#7f1d1d] bg-[#2a0c11] px-1.5 py-0.5 text-[10px] text-[#fca5a5] hover:border-[#f87171] cursor-pointer"
+                                      >
+                                        추방
+                                      </button>
+                                    )}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
                       </div>
-                      <div className="h-56 overflow-y-auto space-y-1 pr-1 text-xs leading-relaxed">
-                        {roomState.chat.map(m => (
-                          <div key={m.id} className={m.system ? 'text-[#7dd3fc]' : 'text-[#e2e8f0]'}>
-                            {m.sender && <b className="text-[#c8aa6e]">{m.sender}: </b>}
-                            {m.text}
-                          </div>
-                        ))}
-                      </div>
-                      <form
-                        onSubmit={e => {
-                          e.preventDefault();
-                          const t = chatInput.trim();
-                          if (!t) return;
-                          sendWs({ type: 'room:chat', text: t });
-                          setChatInput('');
-                        }}
-                        className="mt-2 flex gap-1.5 border-t border-[#1e2d3b] pt-2"
-                      >
-                        <input
-                          value={chatInput}
-                          onChange={e => setChatInput(e.target.value)}
-                          placeholder="친구들에게 메시지 보내기..."
-                          className="flex-1 border border-[#2a3b4c] bg-[#040a11] px-2.5 py-1.5 text-xs text-[#e2e8f0] outline-none focus:border-[#38bdf8]"
-                        />
-                        <button
-                          type="submit"
-                          className="border border-[#38bdf8]/60 bg-[#0b2738] px-3 py-1.5 text-xs font-semibold text-[#bae6fd] hover:bg-[#123d56] cursor-pointer"
+
+                      <div className="flex flex-1 flex-col justify-between border border-[#3c3223] bg-[#060f19e6] p-3">
+                        <div className="mb-2 border-b border-[#1e2d3b] pb-1.5 text-xs font-bold text-[#c8aa6e]">
+                          방 채팅 · 실시간 알림
+                        </div>
+                        <div className="h-32 overflow-y-auto space-y-1 pr-1 text-xs leading-relaxed">
+                          {roomState.chat.map(m => (
+                            <div key={m.id} className={m.system ? 'text-[#7dd3fc]' : 'text-[#e2e8f0]'}>
+                              {m.sender && <b className="text-[#c8aa6e]">{m.sender}: </b>}
+                              {m.text}
+                            </div>
+                          ))}
+                        </div>
+                        <form
+                          onSubmit={e => {
+                            e.preventDefault();
+                            const t = chatInput.trim();
+                            if (!t) return;
+                            sendWs({ type: 'room:chat', text: t });
+                            setChatInput('');
+                          }}
+                          className="mt-2 flex gap-1.5 border-t border-[#1e2d3b] pt-2"
                         >
-                          전송
-                        </button>
-                      </form>
+                          <input
+                            value={chatInput}
+                            onChange={e => setChatInput(e.target.value)}
+                            placeholder="친구들에게 메시지 보내기..."
+                            className="flex-1 border border-[#2a3b4c] bg-[#040a11] px-2.5 py-1.5 text-xs text-[#e2e8f0] outline-none focus:border-[#38bdf8]"
+                          />
+                          <button
+                            type="submit"
+                            className="border border-[#38bdf8]/60 bg-[#0b2738] px-3 py-1.5 text-xs font-semibold text-[#bae6fd] hover:bg-[#123d56] cursor-pointer"
+                          >
+                            전송
+                          </button>
+                        </form>
+                      </div>
                     </div>
                   </div>
                 </div>
@@ -4135,7 +4399,7 @@ export default function App() {
                     </button>
                     {roomState.players.some(p => p.clientId !== roomState.hostId && !p.ready) && (
                       <span className="hidden sm:inline text-xs text-[#fcd34d]">
-                        모든 친구가 &apos;준비 완료&apos;를 눌러야 시작할 수 있습니다.
+                        모든 참가자가 &apos;준비 완료&apos;를 눌러야 시작할 수 있습니다.
                       </span>
                     )}
                   </>
@@ -4269,13 +4533,17 @@ export default function App() {
             <div className="flex items-center gap-5">
               <div className="hidden sm:block h-[2px] w-24 bg-gradient-to-r from-transparent via-[#c8aa6e] to-[#38bdf8]" />
               <h2 className="text-xl font-bold tracking-wider text-[#f0e6d2]">
-                {finalPrep
-                  ? '최종 준비! 룬 · 주문 · 스킨을 확인하세요'
-                  : playerLocked
-                    ? '스킨을 선택해 주세요!'
-                    : isPlayerTurn
-                      ? '챔피언을 선택하세요!'
-                      : '교차 선택 순서 대기 중…'}
+                {isSpectatorRole
+                  ? finalPrep
+                    ? '관전 중 · 잠시 후 협곡이 시작됩니다'
+                    : '👁 관전자 모드 · 양 팀 챔피언 선택 관람 중'
+                  : finalPrep
+                    ? '최종 준비! 룬 · 주문 · 스킨을 확인하세요'
+                    : playerLocked
+                      ? '스킨을 선택해 주세요!'
+                      : isPlayerTurn
+                        ? '챔피언을 선택하세요!'
+                        : '교차 선택 순서 대기 중…'}
               </h2>
               <div className="hidden sm:block h-[2px] w-24 bg-gradient-to-l from-transparent via-[#c8aa6e] to-[#38bdf8]" />
             </div>
@@ -4283,12 +4551,18 @@ export default function App() {
             <div className="mt-1 flex items-center gap-4">
               <span
                 className={`border px-2 py-0.5 text-[11px] font-bold ${
-                  playerTeam === 0
-                    ? 'border-[#38bdf8]/60 bg-[#0b2338] text-[#7dd3fc]'
-                    : 'border-[#f87171]/60 bg-[#2e1017] text-[#fca5a5]'
+                  isSpectatorRole
+                    ? 'border-[#a855f7]/70 bg-[#25103d] text-[#e9d5ff]'
+                    : playerTeam === 0
+                      ? 'border-[#38bdf8]/60 bg-[#0b2338] text-[#7dd3fc]'
+                      : 'border-[#f87171]/60 bg-[#2e1017] text-[#fca5a5]'
                 }`}
               >
-                {playerTeam === 0 ? '내 진영: 블루 팀 (선공)' : '내 진영: 레드 팀 (후공)'}
+                {isSpectatorRole
+                  ? '👁 관전 중 (전체 시야)'
+                  : playerTeam === 0
+                    ? '내 진영: 블루 팀 (선공)'
+                    : '내 진영: 레드 팀 (후공)'}
               </span>
               <div className="text-3xl font-bold text-[#f0e6d2] tabular-nums drop-shadow-[0_0_10px_rgba(200,170,110,0.45)]">
                 {selTimer}
@@ -4308,13 +4582,13 @@ export default function App() {
               <div>
                 <div className="mb-1.5 flex items-center justify-between text-[11px]">
                   <span className="font-bold text-[#60a5fa]">
-                    블루 팀 (선공) {playerTeam === 0 ? '· 우리 팀' : ''}
+                    블루 팀 (선공) {!isSpectatorRole && playerTeam === 0 ? '· 우리 팀' : ''}
                   </span>
                   <span className="text-[#64748b]">1 → 2·3 → 4·5픽</span>
                 </div>
                 <div className="space-y-1.5">
                   {draftSlots[0].map(slot => {
-                    const isEnemySlot = slot.team !== playerTeam;
+                    const isEnemySlot = !isSpectatorRole && slot.team !== playerTeam;
                     const isActive =
                       !finalPrep &&
                       (DRAFT_PHASES[draftPhase] || []).some(([t, si]) => t === 0 && si === slot.slotIdx) &&
@@ -4445,9 +4719,38 @@ export default function App() {
               </div>
             </aside>
 
-            {/* Center Panel: Either Picker Grid (before lock-in) OR Centered Locked-In Showcase (after lock-in) */}
+            {/* Center Panel: Spectator Banner OR Picker Grid OR Locked-In Showcase */}
             <main className="relative flex flex-1 flex-col items-center justify-between px-4 py-3 overflow-hidden">
-              {!playerLocked ? (
+              {isSpectatorRole ? (
+                <div className="flex flex-1 flex-col items-center justify-center gap-4 text-center">
+                  <div className="border border-[#a855f7]/60 bg-[#1a0b2ef0] px-8 py-6 max-w-md shadow-2xl">
+                    <div className="text-xs font-extrabold tracking-widest text-[#d8b4fe]">
+                      SPECTATOR MODE
+                    </div>
+                    <h3 className="mt-1 text-xl font-bold text-[#f0e6d2]">
+                      👁 관전자 모드 — 챔피언 선택 관람 중
+                    </h3>
+                    <p className="mt-2 text-xs leading-relaxed text-[#cbd5e1]">
+                      블루 팀과 레드 팀의 실시간 챔피언 선택 과정을 양쪽 모두 확인하고 있습니다.
+                      경기가 시작되면 자유 시점 카메라와 전체 시야로 관전할 수 있습니다.
+                    </p>
+                    <div className="mt-4 flex items-center justify-center gap-4 text-xs text-[#94a3b8] tabular-nums">
+                      <span>진행 단계 {Math.min(draftPhase + 1, DRAFT_PHASES.length)} / {DRAFT_PHASES.length}</span>
+                      <span>·</span>
+                      <span className="text-[#fde68a] font-bold">남은 시간 {selTimer}초</span>
+                    </div>
+                    {finalPrep && isHost && (
+                      <button
+                        type="button"
+                        onClick={() => sendWs({ type: 'draft:launchNow' })}
+                        className="mt-4 border-2 border-[#c8aa6e] bg-[#16273be6] px-6 py-2 text-xs font-bold text-[#f0e6d2] hover:brightness-115 cursor-pointer"
+                      >
+                        지금 협곡으로 출발 ({selTimer}초)
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : !playerLocked ? (
                 <>
                   {/* Role Filter Tabs + Difficulty + Search */}
                   <div className="relative z-10 flex w-full max-w-[680px] flex-wrap items-center justify-between gap-2 border-b border-[#25313e] pb-2">
@@ -4746,13 +5049,13 @@ export default function App() {
             <aside className="hidden lg:flex w-[300px] shrink-0 flex-col border-l border-[#2b2a22] bg-[#060e18e8] p-2.5 overflow-y-auto">
               <div className="mb-1.5 flex items-center justify-between text-[11px]">
                 <span className="font-bold text-[#f87171]">
-                  레드 팀 (후공) {playerTeam === 1 ? '· 우리 팀' : ''}
+                  레드 팀 (후공) {!isSpectatorRole && playerTeam === 1 ? '· 우리 팀' : ''}
                 </span>
                 <span className="text-[#64748b]">1·2 → 3·4 → 5픽</span>
               </div>
               <div className="space-y-1.5">
                 {draftSlots[1].map(slot => {
-                  const isEnemySlot = slot.team !== playerTeam;
+                  const isEnemySlot = !isSpectatorRole && slot.team !== playerTeam;
                   const isActive =
                     !finalPrep &&
                     (DRAFT_PHASES[draftPhase] || []).some(([t, si]) => t === 1 && si === slot.slotIdx) &&
@@ -4902,45 +5205,55 @@ export default function App() {
               >
                 {roomState ? (isHost ? '← 방 로비로' : '← 방 나가기') : '← 로비'}
               </button>
-              <div className="hidden sm:flex items-center gap-1.5 border border-[#2b2a22] bg-[#08121d] px-2.5 py-1 text-xs text-[#c8aa6e]">
-                <RoleEmblem roleIdx={lane} className="h-4 w-4" />
-                <span>{ROLE_DEFS[lane].fullName}</span>
-              </div>
+              {!isSpectatorRole && (
+                <div className="hidden sm:flex items-center gap-1.5 border border-[#2b2a22] bg-[#08121d] px-2.5 py-1 text-xs text-[#c8aa6e]">
+                  <RoleEmblem roleIdx={lane} className="h-4 w-4" />
+                  <span>{ROLE_DEFS[lane]?.fullName}</span>
+                </div>
+              )}
             </div>
 
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => {
-                  setSpellPickerSlot(null);
-                  setRuneOpen(r => !r);
-                }}
-                className="border border-[#c8aa6e] bg-[#0b1624] px-3.5 py-1.5 text-xs text-[#f0e6d2] hover:bg-[#16283d] cursor-pointer whitespace-nowrap shrink-0"
-              >
-                룬 설정 · {RUNES[rp.p].k[rp.k].split('|')[0]}
-              </button>
-              {[0, 1].map(slot => (
+            {!isSpectatorRole ? (
+              <div className="flex items-center gap-2">
                 <button
-                  key={slot}
                   type="button"
                   onClick={() => {
-                    setRuneOpen(false);
-                    setSpellPickerSlot(spellPickerSlot === slot ? null : slot);
+                    setSpellPickerSlot(null);
+                    setRuneOpen(r => !r);
                   }}
-                  title={SPELLS[spells[slot]].n}
-                  className="relative flex h-9 w-9 items-center justify-center border border-[#c8aa6e] bg-[#0b1624] text-lg cursor-pointer"
+                  className="border border-[#c8aa6e] bg-[#0b1624] px-3.5 py-1.5 text-xs text-[#f0e6d2] hover:bg-[#16283d] cursor-pointer whitespace-nowrap shrink-0"
                 >
-                  {SPELLS[spells[slot]].i}
-                  <small className="absolute right-0.5 bottom-0 text-[8px] font-bold text-[#facc15]">
-                    {'DF'[slot]}
-                  </small>
+                  룬 설정 · {RUNES[rp.p].k[rp.k].split('|')[0]}
                 </button>
-              ))}
-            </div>
+                {[0, 1].map(slot => (
+                  <button
+                    key={slot}
+                    type="button"
+                    onClick={() => {
+                      setRuneOpen(false);
+                      setSpellPickerSlot(spellPickerSlot === slot ? null : slot);
+                    }}
+                    title={SPELLS[spells[slot]].n}
+                    className="relative flex h-9 w-9 items-center justify-center border border-[#c8aa6e] bg-[#0b1624] text-lg cursor-pointer"
+                  >
+                    {SPELLS[spells[slot]].i}
+                    <small className="absolute right-0.5 bottom-0 text-[8px] font-bold text-[#facc15]">
+                      {'DF'[slot]}
+                    </small>
+                  </button>
+                ))}
+              </div>
+            ) : (
+              <div className="text-xs font-bold text-[#d8b4fe]">
+                👁 관전자는 양 팀의 챔피언과 소환사 주문을 모두 볼 수 있습니다
+              </div>
+            )}
 
             <div className="hidden md:block text-right text-[11px] leading-tight text-[#94a3b8]">
               <div className="font-bold text-[#cbd5e1]">
-                5대5 교차 선택 · {playerTeam === 0 ? '블루 진영' : '레드 진영'}
+                {isSpectatorRole
+                  ? '5대5 교차 선택 · 관전자 모드'
+                  : `5대5 교차 선택 · ${playerTeam === 0 ? '블루 진영' : '레드 진영'}`}
               </div>
               <div>소환사의 협곡</div>
             </div>
@@ -5181,7 +5494,9 @@ export default function App() {
               <span>일반 (교차 선택 5v5)</span>
             </div>
             <div className="font-semibold text-[#cbd5e1] tabular-nums">
-              {loadMatchData.playerTeam === 0 ? (
+              {loadMatchData.spectator ? (
+                <span className="text-[#d8b4fe]">👁 관전자 모드 · 자유 시점</span>
+              ) : loadMatchData.playerTeam === 0 ? (
                 <span className="text-[#60a5fa]">블루 팀 진영 배정</span>
               ) : (
                 <span className="text-[#f87171]">레드 팀 진영 배정</span>
@@ -5724,8 +6039,8 @@ export default function App() {
                       }`}
                     >
                       {teamIdx === 0
-                        ? `블루 팀 (${hud.playerTeam === 0 ? '우리 팀' : '상대 팀'})`
-                        : `레드 팀 (${hud.playerTeam === 1 ? '우리 팀' : '상대 팀'})`}
+                        ? `블루 팀${hud.isSpectator ? '' : hud.playerTeam === 0 ? ' (우리 팀)' : ' (상대 팀)'}`
+                        : `레드 팀${hud.isSpectator ? '' : hud.playerTeam === 1 ? ' (우리 팀)' : ' (상대 팀)'}`}
                     </div>
                     {rows.map((entry, idx) => {
                       const pet = entry.petId ? JUNGLE_PETS[entry.petId] : null;

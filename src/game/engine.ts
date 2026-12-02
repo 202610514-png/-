@@ -208,6 +208,8 @@ export interface DragonHudInfo {
 export interface HudSnapshot {
   t: number;
   playerTeam: number;
+  isSpectator: boolean;
+  spectateTargetName?: string;
   score: [number, number];
   cs: number;
   kills: number;
@@ -16361,6 +16363,7 @@ export class GameEngine {
   onShopFeedback?: (ok: boolean, msg?: string) => void;
 
   netRole: 'solo' | 'host' | 'guest' = 'solo';
+  isSpectator = false;
   humanSlots = new Set<string>();
   unitByNetId = new Map<string, Unit>();
   structSeq = 0;
@@ -16491,6 +16494,7 @@ export class GameEngine {
     allySkins?: number[];
     enemySkins?: number[];
     netRole?: 'solo' | 'host' | 'guest';
+    spectator?: boolean;
     dragonEl?: DragonElement;
     humanSlots?: string[];
     slotNames?: Record<string, string>;
@@ -16505,6 +16509,7 @@ export class GameEngine {
   }) {
     this.stopLoop();
     this.netRole = opts.netRole ?? 'solo';
+    this.isSpectator = !!opts.spectator;
     this.humanSlots = new Set(opts.humanSlots ?? []);
     this.unitByNetId.clear();
     this.structSeq = 0;
@@ -16940,7 +16945,7 @@ export class GameEngine {
     for (const team of [0, 1] as const) {
       for (let rIdx = 0; rIdx < 5; rIdx++) {
         const slotKey = `${team}_${rIdx}`;
-        const isLocal = team === myTeam && rIdx === opts.lane;
+        const isLocal = !this.isSpectator && team === myTeam && rIdx === opts.lane;
         const isHuman = this.netRole === 'solo' ? isLocal : this.humanSlots.has(slotKey);
         const champIdx =
           this.netRole === 'solo' && isLocal
@@ -16973,12 +16978,13 @@ export class GameEngine {
         ch.scd = [0, 0];
         ch.recalc(true);
         if (!isHuman && !this.isGuest) ItemSystem.autoBuy(ch);
-        if (isLocal) this.player = ch;
+        if (isLocal || (this.isSpectator && team === 0 && rIdx === 0)) this.player = ch;
         if (team === foeTeam && (rIdx === opts.lane || !this.enemy)) this.enemy = ch;
       }
     }
 
-    this.cam = new CameraController(this.player.pos, this.zoom0);
+    this.cam = new CameraController(this.isSpectator ? V(0, 0, 0) : this.player.pos, this.zoom0);
+    if (this.isSpectator) this.cam.lock = false;
     this.cam.cam.updateProjectionMatrix();
 
     if (!this.isSoftwareGl) {
@@ -17262,7 +17268,7 @@ export class GameEngine {
   }
 
   learnSkill(idx: number) {
-    if (!this.running) return;
+    if (!this.running || this.isSpectator) return;
     if (this.isGuest) {
       if (!SkillSystem.can(this.player, idx)) return;
       this.onNetInput?.({ kind: 'learnSkill', skillIdx: idx });
@@ -17273,7 +17279,7 @@ export class GameEngine {
   }
 
   castSkillFromUI(idx: number) {
-    if (!this.running || this.paused) return;
+    if (!this.running || this.paused || this.isSpectator) return;
     const p = this.player;
     const g = this.ground();
     if (this.isGuest) {
@@ -17408,7 +17414,7 @@ export class GameEngine {
   }
 
   castSpellFromUI(idx: number) {
-    if (!this.running || this.paused) return;
+    if (!this.running || this.paused || this.isSpectator) return;
     const g = this.ground();
     if (this.isGuest) {
       this.onNetInput?.({ kind: 'spell', spellIdx: idx, x: g.x, z: g.z });
@@ -17418,7 +17424,7 @@ export class GameEngine {
   }
 
   buyItem(itemIdx: number, quiet = false) {
-    if (!this.running || !this.player) return;
+    if (!this.running || !this.player || this.isSpectator) return;
     if (this.isGuest) {
       this.onNetInput?.({ kind: 'buy', itemIdx });
       return;
@@ -17427,7 +17433,7 @@ export class GameEngine {
   }
 
   sellItem(slotIdx: number) {
-    if (!this.running || !this.player) return;
+    if (!this.running || !this.player || this.isSpectator) return;
     if (this.isGuest) {
       this.onNetInput?.({ kind: 'sell', slotIdx });
       return;
@@ -17436,7 +17442,7 @@ export class GameEngine {
   }
 
   undoItem() {
-    if (!this.running || !this.player) return;
+    if (!this.running || !this.player || this.isSpectator) return;
     if (this.isGuest) {
       this.onNetInput?.({ kind: 'undo' });
       return;
@@ -17731,6 +17737,15 @@ export class GameEngine {
   private updateFogOfWar() {
     if (!this.fogTex) return;
     const N = this.FOG_N;
+    if (this.isSpectator) {
+      for (let i = 3; i < this.fogTexData.length; i += 4) {
+        this.fogTexData[i] = 0;
+      }
+      this.fogTex.needsUpdate = true;
+      const mctx = this.fogCanvas.getContext('2d');
+      if (mctx) mctx.clearRect(0, 0, N, N);
+      return;
+    }
     const span = 144 * MAP_SCALE;
     const half = span / 2;
     const cell = span / N;
@@ -17935,7 +17950,20 @@ export class GameEngine {
     }
   }
 
+  spectateChampion(champSlotZeroToNine: number) {
+    if (!this.running || !this.isSpectator) return;
+    const champs = this.units.filter((u): u is Champion => u instanceof Champion);
+    const target = champs[champSlotZeroToNine];
+    if (!target) return;
+    this.player = target;
+    if (this.cam) {
+      this.cam.f.copy(target.pos);
+    }
+    this.emitHud();
+  }
+
   triggerEmote(targetChamp?: Champion) {
+    if (!targetChamp && this.isSpectator) return;
     const c = targetChamp ?? this.player;
     if (!this.running || (!targetChamp && this.paused) || !c.alive) return;
     if (!targetChamp && !this.applyingNetEvent) {
@@ -18002,7 +18030,7 @@ export class GameEngine {
     }
   };
   private onMouseDown = (e: MouseEvent) => {
-    if (!this.running || this.paused || !this.player.alive) return;
+    if (!this.running || this.paused || this.isSpectator || !this.player.alive) return;
     this.mx = e.clientX;
     this.my = e.clientY;
     const g = this.ground();
@@ -18087,6 +18115,29 @@ export class GameEngine {
   private onKeyDown = (e: KeyboardEvent) => {
     if (!this.running) return;
     const k = e.code;
+
+    if (this.isSpectator) {
+      if (k === 'Escape') {
+        this.onPauseToggle();
+        return;
+      }
+      if (this.paused) return;
+      if (k === 'KeyY') {
+        this.toggleCamLock();
+        return;
+      }
+      if (k === 'Space') {
+        e.preventDefault();
+        if (this.cam) this.cam.f.copy(this.player.pos);
+        return;
+      }
+      const numDigits = ['Digit1', 'Digit2', 'Digit3', 'Digit4', 'Digit5', 'Digit6', 'Digit7', 'Digit8', 'Digit9', 'Digit0'];
+      const dIdx = numDigits.indexOf(k);
+      if (dIdx >= 0) {
+        this.spectateChampion(dIdx);
+      }
+      return;
+    }
 
     // Prevent Ctrl+W / Ctrl+Q / Ctrl+E / Ctrl+R browser shortcuts immediately
     const i = ['KeyQ', 'KeyW', 'KeyE', 'KeyR'].indexOf(k);
@@ -18277,7 +18328,7 @@ export class GameEngine {
   };
 
   private onKeyUp = (e: KeyboardEvent) => {
-    if (!this.running || this.paused) return;
+    if (!this.running || this.paused || this.isSpectator) return;
     const k = e.code;
     const i = ['KeyQ', 'KeyW', 'KeyE', 'KeyR'].indexOf(k);
     if (i >= 0 && this.heldSkill === i) {
@@ -18398,7 +18449,7 @@ export class GameEngine {
       }
       if (e.button === 2) {
         e.preventDefault();
-        if (!this.paused && this.player.alive) {
+        if (!this.paused && !this.isSpectator && this.player.alive) {
           const dest = this.minimapClientToWorld(e.clientX, e.clientY);
           const am = this.amode;
           this.amode = false;
@@ -18618,7 +18669,7 @@ export class GameEngine {
       u.mesh.position.set(u.pos.x, yLift, u.pos.z);
       u.mesh.visible =
         u.alive &&
-        u.seenBy(this.playerTeam) &&
+        (this.isSpectator || u.seenBy(this.playerTeam)) &&
         !(u instanceof Champion && (u.zacReviveT > 0 || u.yiQActiveT > 0 || u.kaynRActiveT > 0));
     }
 
@@ -18931,7 +18982,7 @@ export class GameEngine {
       u.mesh.position.set(u.pos.x, yLift, u.pos.z);
       u.mesh.visible =
         u.alive &&
-        u.seenBy(this.playerTeam) &&
+        (this.isSpectator || u.seenBy(this.playerTeam)) &&
         !(u instanceof Champion && (u.zacReviveT > 0 || u.yiQActiveT > 0 || u.kaynRActiveT > 0));
     }
 
@@ -19748,7 +19799,10 @@ export class GameEngine {
   private updateDOMOverlay(dt: number) {
     for (const u of this.units) {
       const s =
-        !this.matchEnding && u.alive && u.seenBy(this.playerTeam) && !(u instanceof Champion && u.kaynRActiveT > 0)
+        !this.matchEnding &&
+        u.alive &&
+        (this.isSpectator || u.seenBy(this.playerTeam)) &&
+        !(u instanceof Champion && u.kaynRActiveT > 0)
           ? this.projToScreen(u.pos, u.hb + (u.airborneT > 0 ? 1.4 : 0))
           : null;
       if (!s) {
@@ -20011,7 +20065,7 @@ export class GameEngine {
 
     // Visible Units (LoL tactical icons)
     this.units.forEach(u => {
-      if (!u.alive || !u.seenBy(this.playerTeam)) return;
+      if (!u.alive || (!this.isSpectator && !u.seenBy(this.playerTeam))) return;
       const [a, b] = p(u.pos);
       if (u.type === 'nexus') {
         x.fillStyle = u.team ? '#ef4444' : '#38bdf8';
@@ -20270,6 +20324,8 @@ export class GameEngine {
     this.onHudUpdate({
       t: this.t,
       playerTeam: this.playerTeam,
+      isSpectator: this.isSpectator,
+      spectateTargetName: p.playerName || p.def.n,
       score: [this.score[0], this.score[1]],
       cs: p.cs,
       kills: p.kills,

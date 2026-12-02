@@ -229,7 +229,7 @@ function removeClientFromRoom(clientId, notifySelf = true) {
     const removed = room.state.players[idx];
     room.state.players.splice(idx, 1);
     pushChat(room, `${removed.name} 님이 방을 나갔습니다.`, undefined, true);
-    if (room.state.draftSlots) {
+    if (room.state.draftSlots && (removed.team === 0 || removed.team === 1)) {
       const ds = room.state.draftSlots[removed.team].find(s => s.clientId === clientId);
       if (ds) {
         ds.clientId = null;
@@ -480,13 +480,14 @@ async function startServer() {
         while (rooms.has(roomId)) roomId = genRoomCode();
 
         const mode = msg.mode === 'custom' ? 'custom' : 'coop';
-        const roleIdx = Math.max(0, Math.min(4, msg.roleIdx ?? 1));
+        const team = mode === 'coop' && msg.team === 1 ? 0 : msg.team ?? 0;
+        const roleIdx = team === 2 ? -1 : Math.max(0, Math.min(4, msg.roleIdx ?? 1));
         const name = (msg.name || '소환사').trim().slice(0, 16) || '소환사';
 
         const player = {
           clientId: cid,
           name,
-          team: 0,
+          team,
           roleIdx,
           ready: true,
           connected: true,
@@ -497,6 +498,7 @@ async function startServer() {
             roomId,
             hostId: cid,
             mode,
+            fillAi: true,
             phase: 'lobby',
             players: [player],
             draftSlots: null,
@@ -513,7 +515,7 @@ async function startServer() {
           aiPickCooldown: 1,
           lastEmptyAt: null,
         };
-        pushChat(room, `${name} 님이 멀티플레이 방(${roomId})을 만들었습니다.`, undefined, true);
+        pushChat(room, `${name} 님이 커스텀 방(${roomId})을 만들었습니다.`, undefined, true);
         rooms.set(roomId, room);
         clientRoom.set(cid, roomId);
         broadcastRoom(room);
@@ -583,7 +585,7 @@ async function startServer() {
         const clean = (msg.name || '').trim().slice(0, 16);
         if (clean) {
           player.name = clean;
-          if (room.state.draftSlots) {
+          if (room.state.draftSlots && (player.team === 0 || player.team === 1)) {
             const ds = room.state.draftSlots[player.team].find(s => s.clientId === cid);
             if (ds) ds.summonerName = clean;
           }
@@ -602,6 +604,10 @@ async function startServer() {
               if (open) {
                 p.team = open.team;
                 p.roleIdx = open.roleIdx;
+              } else {
+                p.team = 2;
+                p.roleIdx = -1;
+                p.ready = true;
               }
             }
           }
@@ -612,6 +618,18 @@ async function startServer() {
 
       if (msg.type === 'room:selectSlot') {
         if (room.state.phase !== 'lobby') return;
+        if (msg.team === 2) {
+          const specCount = room.state.players.filter(p => p.team === 2 && p.clientId !== cid).length;
+          if (specCount >= 4) {
+            sendToClient(cid, { type: 'room:error', message: '관전석은 최대 4명까지 가능합니다.' });
+            return;
+          }
+          player.team = 2;
+          player.roleIdx = -1;
+          player.ready = true;
+          broadcastRoom(room);
+          return;
+        }
         const targetTeam = room.state.mode === 'coop' ? 0 : msg.team === 1 ? 1 : 0;
         const targetRole = Math.max(0, Math.min(4, msg.roleIdx));
         const occupant = room.state.players.find(p => p.clientId !== cid && p.team === targetTeam && p.roleIdx === targetRole);
