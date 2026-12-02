@@ -492,14 +492,17 @@ export default function App() {
         const snapshot = `<!doctype html>\n${document.documentElement.outerHTML}`;
         blob = new Blob([snapshot], { type: 'text/html;charset=utf-8' });
       } else {
-        let res = await fetch('/api/download-html', { cache: 'no-store' });
-        if (!res.ok) {
-          res = await fetch('/AETHERIA_RIFT.html', { cache: 'no-store' });
+        let text = '';
+        const res = await fetch('/api/download-html', { cache: 'no-store' });
+        if (res.ok && res.headers.get('x-aetheria-standalone') === '1') {
+          text = await res.text();
+        } else {
+          const staticRes = await fetch('/AETHERIA_RIFT.html', { cache: 'no-store' });
+          if (!staticRes.ok) {
+            throw new Error(`HTTP ${staticRes.status}`);
+          }
+          text = await staticRes.text();
         }
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status}`);
-        }
-        const text = await res.text();
         blob = new Blob([text], { type: 'text/html;charset=utf-8' });
       }
 

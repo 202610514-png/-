@@ -405,6 +405,7 @@ async function startServer() {
     }
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Content-Disposition', 'attachment; filename="AETHERIA_RIFT.html"');
+    res.setHeader('X-Aetheria-Standalone', '1');
     res.sendFile(htmlPath);
   });
 
