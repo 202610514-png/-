@@ -1,0 +1,8 @@
+{
+  "name": "Remix Remix Remix Remix Remix Remix Remix Remix AETHERIA RIFT",
+  "description": "3D MOBA 아레나 게임 - 질풍검 야스오와 데마시아의 힘 가렌으로 협곡의 승리를 쟁취하세요.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

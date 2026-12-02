@@ -1,0 +1,272 @@
+@import "tailwindcss";
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  background: #060d1a;
+  color: #e8ecf8;
+  font-family: 'Plus Jakarta Sans', 'Apple SD Gothic Neo', 'Malgun Gothic', system-ui, sans-serif;
+  font-size: 13px;
+  overflow: hidden;
+  user-select: none;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Health & floating damage bars */
+.unit-bar {
+  position: absolute;
+  transform: translate(-50%, 0);
+  height: 7px;
+  background: rgba(5, 10, 18, 0.85);
+  border: 1px solid #000;
+  pointer-events: none;
+}
+
+.unit-bar-fill {
+  display: block;
+  height: 100%;
+  transition: width 60ms linear;
+}
+
+.unit-bar-lvl {
+  position: absolute;
+  left: -18px;
+  top: -5px;
+  font-size: 10px;
+  font-weight: 700;
+  background: #14223a;
+  color: #f0e6d2;
+  border: 1px solid #8a7242;
+  padding: 0 4px;
+  border-radius: 3px;
+  line-height: 14px;
+}
+
+.unit-bar-flow {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: -4px;
+  height: 3px;
+  background: rgba(5, 10, 18, 0.8);
+}
+
+.unit-bar-flow-fill {
+  display: block;
+  height: 100%;
+}
+
+.float-dmg {
+  position: absolute;
+  transform: translate(-50%, 0);
+  font-weight: 800;
+  text-shadow: 0 1px 3px #000, 0 0 6px #000;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+/* Title diagonal cards */
+.diag-card {
+  flex: 1;
+  margin-left: -5.5%;
+  clip-path: polygon(16% 0, 100% 0, 84% 100%, 0 100%);
+  transition: transform 0.2s cubic-bezier(0.16, 1, 0.3, 1), filter 0.2s ease;
+}
+
+.diag-card:hover {
+  filter: brightness(1.08);
+}
+
+.diag-card.active {
+  filter: brightness(1.16);
+}
+
+/* Lobby lane diamond */
+.lane-diamond {
+  width: 44px;
+  height: 44px;
+  margin: 6px auto 12px;
+  border: 3px solid #0e7490;
+  transform: rotate(45deg);
+  background: #0a1a24;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.lane-diamond b {
+  transform: rotate(-45deg);
+  font-size: 13px;
+  color: #d8f0f4;
+}
+
+.lane-item.active .lane-diamond {
+  border-color: #c8aa6e;
+  background: #2a2410;
+}
+
+/* Custom scrollbar for shop & modals */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: #061018;
+}
+::-webkit-scrollbar-thumb {
+  background: #284252;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #c8aa6e;
+}
+
+@keyframes lolLockRing {
+  0% {
+    transform: scale(0.72);
+    opacity: 0.95;
+  }
+  100% {
+    transform: scale(1.48);
+    opacity: 0;
+  }
+}
+
+@keyframes lolLockFlash {
+  0% {
+    opacity: 0.95;
+    transform: scale(0.88);
+  }
+  45% {
+    opacity: 0.45;
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.18);
+  }
+}
+
+@keyframes lolPortraitIn {
+  0% {
+    opacity: 0;
+    transform: scale(1.14);
+    filter: brightness(1.85);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+    filter: brightness(1);
+  }
+}
+
+@keyframes killBannerPop {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -10px) scale(0.94);
+  }
+  100% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+}
+
+@keyframes killFeedSlide {
+  0% {
+    opacity: 0;
+    transform: translateX(24px);
+  }
+  100% {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+.anim-lock-ring {
+  animation: lolLockRing 0.72s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-lock-flash {
+  animation: lolLockFlash 0.65s ease-out forwards;
+}
+
+.anim-portrait-in {
+  animation: lolPortraitIn 0.48s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-kill-banner {
+  animation: killBannerPop 0.24s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-kill-feed {
+  animation: killFeedSlide 0.22s ease-out forwards;
+}
+
+@keyframes welcomeBannerFade {
+  0% {
+    opacity: 0;
+    transform: translate(-50%, -8px) scale(0.96);
+  }
+  12% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  80% {
+    opacity: 1;
+    transform: translate(-50%, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(-50%, -4px) scale(0.99);
+  }
+}
+
+@keyframes loadCardIn {
+  0% {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes loadShimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.anim-welcome-banner {
+  animation: welcomeBannerFade 5.4s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-minion-banner {
+  animation: welcomeBannerFade 4.5s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-dragon-banner {
+  animation: welcomeBannerFade 5.6s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.anim-load-card {
+  animation: loadCardIn 0.45s cubic-bezier(0.16, 1, 0.3, 1) backwards;
+}
+
+.anim-load-shimmer {
+  background-size: 200% 100%;
+  animation: loadShimmer 2.2s linear infinite;
+}
