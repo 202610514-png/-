@@ -34,17 +34,12 @@ import { MqttTopicHub } from './mqttBridge';
 
 const TRYSTERO_APP_ID = 'aetheria-rift-moba-v2';
 
-// Live-verified low-latency Nostr relays (excludes dead/rate-limited relays like snort.social / damus.io)
+// Top 4 live-verified lowest-latency Nostr relays
 const VERIFIED_NOSTR_RELAYS = [
   'wss://offchain.pub',
   'wss://nostr.mom',
   'wss://nos.lol',
   'wss://relay.primal.net',
-  'wss://relay.minibolt.info',
-  'wss://relay.ditto.pub',
-  'wss://bucket.coracle.social',
-  'wss://relay.nostr.net',
-  'wss://relay.fundstr.me',
 ];
 
 const STUN_ICE_SERVERS: RTCIceServer[] = [
@@ -220,9 +215,9 @@ function trysteroRoomConfig() {
 }
 
 /**
- * Serverless Hybrid P2P Multiplayer Client:
- *  - Primary: Trystero WebRTC DataChannels over verified Nostr relays (direct P2P when NAT allows)
- *  - Fallback & Discovery: Pure-browser MQTT-over-WSS relay (works across symmetric NAT & school firewalls)
+ * Pure Vercel Serverless Multiplayer Client:
+ *  - Primary: Trystero Nostr WebRTC DataChannel (direct low-latency P2P)
+ *  - Fallback: Compressed Deflate-Raw MQTT WSS Relay with adaptive RTT routing
  */
 export class AetheriaNetClient {
   readonly clientId: string;
@@ -301,25 +296,21 @@ export class AetheriaNetClient {
     this.pendingRoomJoin = roomId ? extractRoomCodeFromInput(roomId) : null;
   }
 
-  setCustomServerUrl(_raw: string) {
-    this.mqttHub?.wakeAll();
-    this.refreshTransportStatus();
-  }
-
   getStatus(): NetConnectionStatus {
     return this.status;
   }
 
   cancelJoinRoom() {
+    this.pendingRoomJoin = null;
     if (this.activeRoomId && !this.hostRoom && !this.latestRoom) {
       this.leaveP2PRoom(true);
     }
   }
 
-  private setStatus(next: NetConnectionStatus) {
-    if (this.status !== next) {
+  private setStatus(next: NetConnectionStatus, attempt = 0) {
+    if (this.status !== next || attempt > 0) {
       this.status = next;
-      this.callbacks.onStatusChange?.(next, 0);
+      this.callbacks.onStatusChange?.(next, attempt);
     }
   }
 
@@ -448,14 +439,6 @@ export class AetheriaNetClient {
   connect() {
     this.disposed = false;
     this.setStatus('connecting');
-
-    if (!this.mqttHub) {
-      this.mqttHub = new MqttTopicHub(this.clientId, () => {
-        this.refreshTransportStatus();
-      });
-    }
-
-    this.callbacks.onWelcome?.(this.clientId);
     window.addEventListener('online', this.onBrowserOnline);
     window.addEventListener('offline', this.onBrowserOffline);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
@@ -466,6 +449,12 @@ export class AetheriaNetClient {
       this.refreshTransportStatus();
     }, 1500);
 
+    if (!this.mqttHub) {
+      this.mqttHub = new MqttTopicHub(this.clientId, () => {
+        this.refreshTransportStatus();
+      });
+    }
+    this.callbacks.onWelcome?.(this.clientId);
     this.refreshTransportStatus();
 
     if (this.pendingRoomJoin) {
@@ -473,6 +462,14 @@ export class AetheriaNetClient {
       this.pendingRoomJoin = null;
       this.joinP2PRoom(code, this.callbacks.getName());
     }
+  }
+
+  private resetActiveSessions() {
+    this.leaveQuickQueue(false);
+    this.leaveP2PRoom(false);
+    this.mqttHub?.dispose();
+    this.mqttHub = null;
+    this.latestRoom = null;
   }
 
   dispose() {
@@ -484,10 +481,7 @@ export class AetheriaNetClient {
       window.clearInterval(this.statusPollTimer);
       this.statusPollTimer = null;
     }
-    this.leaveQuickQueue(false);
-    this.leaveP2PRoom(false);
-    this.mqttHub?.dispose();
-    this.mqttHub = null;
+    this.resetActiveSessions();
     this.setStatus('disconnected');
   }
 
@@ -544,6 +538,11 @@ export class AetheriaNetClient {
   private publishRoomMqtt(pkt: MqttRoomWirePacket, customMsgId?: string) {
     if (!this.roomMqttTopic || !this.mqttHub) return;
     this.mqttHub.publish(this.roomMqttTopic, pkt, customMsgId);
+  }
+
+  private publishRoomMqttFast(pkt: MqttRoomWirePacket) {
+    if (!this.roomMqttTopic || !this.mqttHub) return;
+    this.mqttHub.publishFast(this.roomMqttTopic, pkt);
   }
 
   // =========================================================================
@@ -1652,9 +1651,9 @@ export class AetheriaNetClient {
       if (this.getLiveWebRtcPeerIds().length > 0) {
         sendAction<NetMatchSnapshot>(this.actSnap, msg.snap);
       }
-      if (this.anyPlayerNeedsRelay() && now - this.lastMqttSnapSendAt >= 65) {
+      if (this.anyPlayerNeedsRelay() && now - this.lastMqttSnapSendAt >= 60) {
         this.lastMqttSnapSendAt = now;
-        this.publishRoomMqtt({ ch: 'snap', snap: msg.snap });
+        this.publishRoomMqttFast({ ch: 'snap', snap: msg.snap });
       }
       return;
     }
@@ -1703,7 +1702,7 @@ export class AetheriaNetClient {
         const target = this.hostPeerId ?? this.clientToPeer.get(curRoom.hostId) ?? undefined;
         sendAction<InputPacket>(this.actInput, pkt, target);
       } else {
-        this.publishRoomMqtt({ ch: 'input', pkt });
+        this.publishRoomMqttFast({ ch: 'input', pkt });
       }
       return;
     }

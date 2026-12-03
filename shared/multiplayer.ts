@@ -241,6 +241,7 @@ export interface NetUnitSnap {
 
 export interface NetMatchSnapshot {
   seq: number;
+  full?: boolean;
   t: number;
   nw: number;
   wn: number;
@@ -252,7 +253,7 @@ export interface NetMatchSnapshot {
   units: NetUnitSnap[];
   wards: { x: number; z: number; team: number }[];
   shrines: { x: number; z: number; team: number; until: number }[];
-  killFeed: {
+  killFeed?: {
     id: number;
     time: number;
     killerId: string;
@@ -339,6 +340,9 @@ export type ClientToServerMsg =
   | { type: 'draft:runes'; runes: RuneProfileNet }
   | { type: 'draft:launchNow' }
   | { type: 'room:returnLobby' }
+  | { type: 'queue:join'; name: string; mode: RoomMode; roleIdx: number }
+  | { type: 'queue:leave' }
+  | { type: 'queue:startNow' }
   | { type: 'game:input'; input: NetPlayerInput }
   | { type: 'game:snapshot'; snap: NetMatchSnapshot }
   | { type: 'game:event'; event: NetGameEvent }
@@ -350,6 +354,7 @@ export type ServerToClientMsg =
   | { type: 'room:state'; room: RoomState }
   | { type: 'room:left' }
   | { type: 'room:error'; message: string }
+  | { type: 'queue:state'; state: QuickQueueState }
   | { type: 'game:input'; fromClientId: string; slotKey: string; input: NetPlayerInput }
   | { type: 'game:snapshot'; snap: NetMatchSnapshot }
   | { type: 'game:event'; event: NetGameEvent }

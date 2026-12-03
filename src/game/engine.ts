@@ -16375,6 +16375,9 @@ export class GameEngine {
   applyingNetEvent = false;
   netWards: { x: number; z: number; team: number }[] = [];
   private lastNetKillBannerId = 0;
+  private lastNetStructState = new Map<string, string>();
+  private lastNetMonsterState = new Map<string, string>();
+  private lastNetKillFeedSig = '';
   private lastMoveInputAt = 0;
   private lastMoveX = 0;
   private lastMoveZ = 0;
@@ -16521,6 +16524,10 @@ export class GameEngine {
     this.applyingNetEvent = false;
     this.netWards = [];
     this.lastNetKillBannerId = 0;
+    this.lastNetStructState.clear();
+    this.lastNetMonsterState.clear();
+    this.lastNetKillFeedSig = '';
+    this.lastSnapRecvAt = 0;
     this.shq = opts.shq;
     this.zoom0 = opts.zoom0;
     this.playerTeam = opts.playerTeam === 1 ? 1 : 0;
@@ -17926,6 +17933,8 @@ export class GameEngine {
     const c = targetChamp ?? this.player;
     if (!c.alive || c.dash || c.airborneT > 0 || c.stunT > 0 || (!this.applyingNetEvent && c.recall > 0)) return;
     if (this.isGuest && !targetChamp && !this.applyingNetEvent) {
+      c.moveT = null;
+      c.amove = false;
       this.onNetInput?.({ kind: 'recall' });
       return;
     }
@@ -18071,9 +18080,20 @@ export class GameEngine {
       const t = this.pick();
       if (this.isGuest) {
         if (t && t.netId) {
+          c.moveT = null;
+          c.amove = false;
           this.onNetInput?.({ kind: 'attack', targetNetId: t.netId });
           FX.ring(t.pos, t.r * 2 + 1, 0xff4444, 0.4);
         } else {
+          if (c.alive) {
+            c.zacECharging = false;
+            c.zacEChargeT = 0;
+            c.viegoWCharging = false;
+            c.viegoWChargeT = 0;
+            c.cancelRecall();
+            c.moveT = g.clone();
+            c.amove = false;
+          }
           this.sendMoveInput(g.x, g.z, false);
           FX.ring(g, 1, 0x66ff88, 0.5);
         }
@@ -18096,6 +18116,15 @@ export class GameEngine {
       this.amode = false;
       this.setCursor();
       if (this.isGuest) {
+        if (c.alive) {
+          c.zacECharging = false;
+          c.zacEChargeT = 0;
+          c.viegoWCharging = false;
+          c.viegoWChargeT = 0;
+          c.cancelRecall();
+          c.moveT = g.clone();
+          c.amove = true;
+        }
         this.sendMoveInput(g.x, g.z, true);
         FX.ring(g, 1, 0xffaa44, 0.5);
         return;
@@ -18307,6 +18336,9 @@ export class GameEngine {
       this.setCursor();
     } else if (k === 'KeyS') {
       if (this.isGuest) {
+        c.moveT = null;
+        c.amove = false;
+        c.cancelRecall();
         this.onNetInput?.({ kind: 'stop' });
         return;
       }
@@ -18455,6 +18487,13 @@ export class GameEngine {
           this.amode = false;
           this.setCursor();
           if (this.isGuest) {
+            this.player.zacECharging = false;
+            this.player.zacEChargeT = 0;
+            this.player.viegoWCharging = false;
+            this.player.viegoWChargeT = 0;
+            this.player.cancelRecall();
+            this.player.moveT = dest.clone();
+            this.player.amove = am;
             this.sendMoveInput(dest.x, dest.z, am);
             FX.ring(dest, 1.4, 0x66ff88, 0.5);
             return;
@@ -18890,23 +18929,45 @@ export class GameEngine {
     for (const u of this.units) {
       const prevX = u.pos.x;
       const prevZ = u.pos.z;
-      if (u.netTargetPos) {
-        u.netSnapAge += dt;
-        if (u.alive && u.netSnapAge <= 0.085 && (u.netVelX !== 0 || u.netVelZ !== 0)) {
-          u.netTargetPos.x += u.netVelX * dt;
-          u.netTargetPos.z += u.netVelZ * dt;
+      const isPredictedLocal =
+        u === this.player &&
+        !this.isSpectator &&
+        u instanceof Champion &&
+        u.alive &&
+        u.moveT !== null &&
+        u.stunT <= 0 &&
+        u.airborneT <= 0 &&
+        u.fearT <= 0 &&
+        !u.zacECharging &&
+        !u.viegoWCharging &&
+        u.recall <= 0;
+
+      if (isPredictedLocal && u instanceof Champion && u.moveT) {
+        const arrived = CombatSystem.move(u, u.moveT, dt);
+        if (arrived) {
+          u.moveT = null;
         }
-        if (u.pos.distanceTo(u.netTargetPos) > 10) {
-          u.pos.copy(u.netTargetPos);
-        } else {
-          u.pos.lerp(u.netTargetPos, posAlpha);
+        u.netMoving = !arrived;
+        if (u.netTargetPos) u.netSnapAge += dt;
+      } else {
+        if (u.netTargetPos) {
+          u.netSnapAge += dt;
+          if (u.alive && u.netSnapAge <= 0.15 && (u.netVelX !== 0 || u.netVelZ !== 0)) {
+            u.netTargetPos.x += u.netVelX * dt;
+            u.netTargetPos.z += u.netVelZ * dt;
+          }
+          if (u.pos.distanceTo(u.netTargetPos) > 10) {
+            u.pos.copy(u.netTargetPos);
+          } else {
+            u.pos.lerp(u.netTargetPos, posAlpha);
+          }
         }
-      }
-      if (u.netTargetRotY !== null && u.netTargetRotY !== undefined) {
-        let diff = u.netTargetRotY - u.mesh.rotation.y;
-        while (diff > Math.PI) diff -= Math.PI * 2;
-        while (diff < -Math.PI) diff += Math.PI * 2;
-        u.mesh.rotation.y += diff * rotAlpha;
+        if (u.netTargetRotY !== null && u.netTargetRotY !== undefined) {
+          let diff = u.netTargetRotY - u.mesh.rotation.y;
+          while (diff > Math.PI) diff -= Math.PI * 2;
+          while (diff < -Math.PI) diff += Math.PI * 2;
+          u.mesh.rotation.y += diff * rotAlpha;
+        }
       }
 
       if (u instanceof Champion) {
@@ -19084,7 +19145,12 @@ export class GameEngine {
   }
 
   private buildNetSnapshot(): NetMatchSnapshot {
+    const seq = ++this.netSeq;
+    const isKeyframe = seq % 20 === 1;
+    const r1 = (v: number) => Math.round(v * 10) / 10;
+    const r2 = (v: number) => Math.round(v * 100) / 100;
     const units: NetUnitSnap[] = [];
+
     for (const u of this.units) {
       if (!u.netId) continue;
       const tp: NetUnitSnap['tp'] =
@@ -19097,34 +19163,50 @@ export class GameEngine {
               : u.type === 'nexus'
                 ? 'x'
                 : 't';
+
+      if (tp === 't' || tp === 'x') {
+        const sig = `${u.alive ? 1 : 0}:${Math.round(u.hp)}:${Math.round(u.shield)}`;
+        if (!isKeyframe && this.lastNetStructState.get(u.netId) === sig) {
+          continue;
+        }
+        this.lastNetStructState.set(u.netId, sig);
+      } else if (tp === 'n' && u instanceof Monster) {
+        const dtSig = u.key === 'dragon' ? Math.ceil(u.deadT) : u.deadT > 0 ? 1 : 0;
+        const sig = `${u.alive ? 1 : 0}:${Math.round(u.hp)}:${Math.round(u.shield)}:${r1(u.pos.x)}:${r1(u.pos.z)}:${dtSig}:${u.stunT > 0 ? 1 : 0}:${u.airborneT > 0 ? 1 : 0}`;
+        if (!isKeyframe && this.lastNetMonsterState.get(u.netId) === sig) {
+          continue;
+        }
+        this.lastNetMonsterState.set(u.netId, sig);
+      }
+
       const snap: NetUnitSnap = {
         id: u.netId,
         tp,
         tm: u.team,
         al: u.alive,
-        x: Math.round(u.pos.x * 100) / 100,
-        z: Math.round(u.pos.z * 100) / 100,
-        ry: Math.round(u.mesh.rotation.y * 1000) / 1000,
+        x: r1(u.pos.x),
+        z: r1(u.pos.z),
+        ry: r2(u.mesh.rotation.y),
         hp: Math.round(u.hp),
         mh: Math.round(u.maxhp),
         sh: Math.round(u.shield),
       };
       if (u.airborneT > 0) {
-        snap.ab = Math.round(u.airborneT * 100) / 100;
+        snap.ab = r2(u.airborneT);
         snap.abd = u.airborneDur;
         snap.abp = u.airbornePeak;
       }
-      if (u.stunT > 0) snap.st = Math.round(u.stunT * 100) / 100;
-      if (u.fearT > 0) snap.fr = Math.round(u.fearT * 100) / 100;
+      if (u.stunT > 0) snap.st = r2(u.stunT);
+      if (u.fearT > 0) snap.fr = r2(u.fearT);
       if (u.inBrush) snap.ib = true;
       if (u instanceof Minion) snap.mk = u.kind;
       if (u instanceof Monster) {
         snap.mo = u.key;
-        snap.dt = Math.round(u.deadT * 10) / 10;
+        if (u.deadT > 0) snap.dt = r1(u.deadT);
       }
       if (u instanceof Tower && u.isInhib) snap.ih = true;
       if (u instanceof Champion) {
-        snap.ch = {
+        const ch: NetUnitSnap['ch'] = {
           lvl: u.lvl,
           xp: Math.round(u.xp),
           sp: u.sp,
@@ -19134,11 +19216,11 @@ export class GameEngine {
           ad: Math.round(u.ad),
           ap: Math.round(u.ap),
           ar: Math.round(u.armor),
-          as: Math.round(u.as * 100) / 100,
-          ms: Math.round(u.ms * 10) / 10,
-          cr: Math.round(u.cr * 100) / 100,
-          cd: u.cd.map(v => Math.round(v * 10) / 10),
-          scd: u.scd.map(v => Math.round(v * 10) / 10),
+          as: r2(u.as),
+          ms: r1(u.ms),
+          cr: r2(u.cr),
+          cd: u.cd.map(r1),
+          scd: u.scd.map(r1),
           g: Math.round(u.gold),
           er: Math.round(u.earned),
           it: [...u.items],
@@ -19147,135 +19229,146 @@ export class GameEngine {
           a: u.assists,
           cs: u.cs,
           dc: Math.round(u.dmgToChamps),
-          dt: Math.round(u.deadT * 10) / 10,
-          rc: Math.round(u.recall * 10) / 10,
+          dt: r1(u.deadT),
+          rc: r1(u.recall),
           mv: u.netMoving,
-          pet: u.petId,
-          ps: u.petStacks,
-          kf: u.kaynForm,
-          kb: u.kaynBlueOrbs,
-          kr: u.kaynRedOrbs,
-          krf: u.kaynReadyForm,
-          ka: Math.round(u.kaynAltUnlockT * 10) / 10,
-          ke: Math.round(u.kaynET * 10) / 10,
-          kew: u.kaynEInWall,
-          kra: Math.round(u.kaynRActiveT * 10) / 10,
-          sil: Math.round(u.sil * 10) / 10,
-          qs: u.qStacks,
-          qe: Math.round(u.qExpireT * 10) / 10,
-          es: u.eStacks,
-          rb: Math.round(u.rBuffT * 10) / 10,
-          esp: Math.round(u.eSpiritT * 10) / 10,
-          dp: u.dianaPassiveHits,
-          da: Math.round(u.dianaAsBuffT * 10) / 10,
-          pg: Math.round(u.pykeGreyHp),
-          pw: Math.round(u.pykeWT * 10) / 10,
-          pr: Math.round(u.pykeRResetT * 10) / 10,
-          apv: Math.round(u.akaliPassiveT * 10) / 10,
-          ashr: u.akaliInShroud,
-          ae: Math.round(u.akaliEMarkT * 10) / 10,
-          ar2: Math.round(u.akaliR2T * 10) / 10,
-          ms2: u.mordeStacks,
-          mpv: Math.round(u.mordePassiveT * 10) / 10,
-          mw: Math.round(u.mordeWActiveT * 10) / 10,
-          mr: Math.round(u.mordeRealmT * 10) / 10,
-          mb: Math.round(u.mordeBonusStatsT * 10) / 10,
-          sy: u.sylasPassiveStacks,
-          sye: Math.round(u.sylasE2T * 10) / 10,
-          sys: u.sylasStolenId,
-          syst: Math.round(u.sylasStolenT * 10) / 10,
-          zp: Math.round(u.zacPassiveCD * 10) / 10,
-          zq2: Math.round(u.zacQ2T * 10) / 10,
-          ze: u.zacECharging,
-          zec: Math.round(u.zacEChargeT * 10) / 10,
-          zr: Math.round(u.zacRT * 10) / 10,
-          zrv: u.zacReviveT > 0,
-          hq: u.hecQStacks,
-          hw: Math.round(u.hecWT * 10) / 10,
-          he: Math.round(u.hecET * 10) / 10,
-          hb: Math.round(u.hecBonusAd),
-          dm: Math.round(u.dariusMightT * 10) / 10,
-          dw: Math.round(u.dariusWT * 10) / 10,
-          dr: Math.round(u.dariusRResetT * 10) / 10,
-          pk: u.panthStacks,
-          pe: Math.round(u.panthET * 10) / 10,
-          pew: Math.round(u.panthEmpWT * 10) / 10,
-          pq: u.panthQCharging,
-          sq: u.settQLeft,
-          sql: Math.round(u.settWT * 10) / 10,
-          sw: Math.round(u.settGritHoldT * 10) / 10,
-          mfw: Math.round(u.mfWT * 10) / 10,
-          mfr: Math.round(u.mfRChannelT * 10) / 10,
-          lbs: u.lbStealthT > 0 ? 1 : 0,
-          lbw: Math.round(u.lbWPadT * 10) / 10,
-          lbrw: Math.round(u.lbRWPadT * 10) / 10,
-          lbl: u.lbLastSkill,
-          lp: Math.round(u.lucianPassiveT * 10) / 10,
-          lwm: Math.round(u.lucianWMsT * 10) / 10,
-          lr: Math.round(u.lucianRChannelT * 10) / 10,
-          yid: u.yiDoubleCount,
-          yiq: Math.round(u.yiQActiveT * 10) / 10,
-          yiw: Math.round(u.yiWT * 10) / 10,
-          yie: Math.round(u.yiET * 10) / 10,
-          yir: Math.round(u.yiRT * 10) / 10,
-          lf: u.leeFlurryLeft,
-          lq: Math.round(u.leeQMarkT * 10) / 10,
-          lw2: Math.round(u.leeW2T * 10) / 10,
-          lwa: Math.round(u.leeW2ActiveT * 10) / 10,
-          le2: Math.round(u.leeE2T * 10) / 10,
-          vim: u.viegoInMist,
-          vp: Math.round(u.viegoPossessT * 10) / 10,
-          vpn: u.viegoPossessName,
-          vfr: Math.round(u.viegoFreeRT * 10) / 10,
-          vw: u.viegoWCharging,
-          vwc: Math.round(u.viegoWChargeT * 10) / 10,
-          bp: Math.round(u.blitzPassiveCD * 10) / 10,
-          bw: Math.round(u.blitzWT * 10) / 10,
-          be: Math.round(u.blitzET * 10) / 10,
-          xp2: u.xinPassiveCount,
-          xq: u.xinQLeft,
-          xe: Math.round(u.xinET * 10) / 10,
-          xr: Math.round(u.xinRT * 10) / 10,
-          bb: Math.round(u.blueBuffT * 10) / 10,
-          aap: Math.round(u.aatroxPassiveCD * 10) / 10,
-          aaq: u.aatroxQT > 0 ? u.aatroxQStep : 0,
-          aaqs: Math.round(u.aatroxQT * 10) / 10,
-          aar: Math.round(u.aatroxRT * 10) / 10,
-          ks: u.killStreak,
-          ksa: u.kaynShadowArmed,
-          vt: Math.round(u.voliStacks),
-          vq: Math.round(u.voliQT * 10) / 10,
-          vg: Math.round(u.voliRT * 10) / 10,
         };
+        if (u.petId) ch.pet = u.petId;
+        if (u.petStacks) ch.ps = u.petStacks;
+        if (u.kaynForm && u.kaynForm !== 'base') ch.kf = u.kaynForm;
+        if (u.kaynBlueOrbs) ch.kb = u.kaynBlueOrbs;
+        if (u.kaynRedOrbs) ch.kr = u.kaynRedOrbs;
+        if (u.kaynReadyForm) ch.krf = u.kaynReadyForm;
+        if (u.kaynAltUnlockT > 0) ch.ka = r1(u.kaynAltUnlockT);
+        if (u.kaynET > 0) ch.ke = r1(u.kaynET);
+        if (u.kaynEInWall) ch.kew = true;
+        if (u.kaynRActiveT > 0) ch.kra = r1(u.kaynRActiveT);
+        if (u.sil > 0) ch.sil = r1(u.sil);
+        if (u.qStacks) ch.qs = u.qStacks;
+        if (u.qExpireT > 0) ch.qe = r1(u.qExpireT);
+        if (u.eStacks) ch.es = u.eStacks;
+        if (u.rBuffT > 0) ch.rb = r1(u.rBuffT);
+        if (u.eSpiritT > 0) ch.esp = r1(u.eSpiritT);
+        if (u.dianaPassiveHits) ch.dp = u.dianaPassiveHits;
+        if (u.dianaAsBuffT > 0) ch.da = r1(u.dianaAsBuffT);
+        if (u.pykeGreyHp > 0) ch.pg = Math.round(u.pykeGreyHp);
+        if (u.pykeWT > 0) ch.pw = r1(u.pykeWT);
+        if (u.pykeRResetT > 0) ch.pr = r1(u.pykeRResetT);
+        if (u.akaliPassiveT > 0) ch.apv = r1(u.akaliPassiveT);
+        if (u.akaliInShroud) ch.ashr = true;
+        if (u.akaliEMarkT > 0) ch.ae = r1(u.akaliEMarkT);
+        if (u.akaliR2T > 0) ch.ar2 = r1(u.akaliR2T);
+        if (u.mordeStacks) ch.ms2 = u.mordeStacks;
+        if (u.mordePassiveT > 0) ch.mpv = r1(u.mordePassiveT);
+        if (u.mordeWActiveT > 0) ch.mw = r1(u.mordeWActiveT);
+        if (u.mordeRealmT > 0) ch.mr = r1(u.mordeRealmT);
+        if (u.mordeBonusStatsT > 0) ch.mb = r1(u.mordeBonusStatsT);
+        if (u.sylasPassiveStacks) ch.sy = u.sylasPassiveStacks;
+        if (u.sylasE2T > 0) ch.sye = r1(u.sylasE2T);
+        if (u.sylasStolenId) ch.sys = u.sylasStolenId;
+        if (u.sylasStolenT > 0) ch.syst = r1(u.sylasStolenT);
+        if (u.zacPassiveCD > 0) ch.zp = r1(u.zacPassiveCD);
+        if (u.zacQ2T > 0) ch.zq2 = r1(u.zacQ2T);
+        if (u.zacECharging) ch.ze = true;
+        if (u.zacEChargeT > 0) ch.zec = r1(u.zacEChargeT);
+        if (u.zacRT > 0) ch.zr = r1(u.zacRT);
+        if (u.zacReviveT > 0) ch.zrv = true;
+        if (u.hecQStacks) ch.hq = u.hecQStacks;
+        if (u.hecWT > 0) ch.hw = r1(u.hecWT);
+        if (u.hecET > 0) ch.he = r1(u.hecET);
+        if (u.hecBonusAd > 0) ch.hb = Math.round(u.hecBonusAd);
+        if (u.dariusMightT > 0) ch.dm = r1(u.dariusMightT);
+        if (u.dariusWT > 0) ch.dw = r1(u.dariusWT);
+        if (u.dariusRResetT > 0) ch.dr = r1(u.dariusRResetT);
+        if (u.panthStacks) ch.pk = u.panthStacks;
+        if (u.panthET > 0) ch.pe = r1(u.panthET);
+        if (u.panthEmpWT > 0) ch.pew = r1(u.panthEmpWT);
+        if (u.panthQCharging) ch.pq = true;
+        if (u.settQLeft) ch.sq = u.settQLeft;
+        if (u.settWT > 0) ch.sql = r1(u.settWT);
+        if (u.settGritHoldT > 0) ch.sw = r1(u.settGritHoldT);
+        if (u.mfWT > 0) ch.mfw = r1(u.mfWT);
+        if (u.mfRChannelT > 0) ch.mfr = r1(u.mfRChannelT);
+        if (u.lbStealthT > 0) ch.lbs = 1;
+        if (u.lbWPadT > 0) ch.lbw = r1(u.lbWPadT);
+        if (u.lbRWPadT > 0) ch.lbrw = r1(u.lbRWPadT);
+        if (u.lbLastSkill) ch.lbl = u.lbLastSkill;
+        if (u.lucianPassiveT > 0) ch.lp = r1(u.lucianPassiveT);
+        if (u.lucianWMsT > 0) ch.lwm = r1(u.lucianWMsT);
+        if (u.lucianRChannelT > 0) ch.lr = r1(u.lucianRChannelT);
+        if (u.yiDoubleCount) ch.yid = u.yiDoubleCount;
+        if (u.yiQActiveT > 0) ch.yiq = r1(u.yiQActiveT);
+        if (u.yiWT > 0) ch.yiw = r1(u.yiWT);
+        if (u.yiET > 0) ch.yie = r1(u.yiET);
+        if (u.yiRT > 0) ch.yir = r1(u.yiRT);
+        if (u.leeFlurryLeft) ch.lf = u.leeFlurryLeft;
+        if (u.leeQMarkT > 0) ch.lq = r1(u.leeQMarkT);
+        if (u.leeW2T > 0) ch.lw2 = r1(u.leeW2T);
+        if (u.leeW2ActiveT > 0) ch.lwa = r1(u.leeW2ActiveT);
+        if (u.leeE2T > 0) ch.le2 = r1(u.leeE2T);
+        if (u.viegoInMist) ch.vim = true;
+        if (u.viegoPossessT > 0) ch.vp = r1(u.viegoPossessT);
+        if (u.viegoPossessName) ch.vpn = u.viegoPossessName;
+        if (u.viegoFreeRT > 0) ch.vfr = r1(u.viegoFreeRT);
+        if (u.viegoWCharging) ch.vw = true;
+        if (u.viegoWChargeT > 0) ch.vwc = r1(u.viegoWChargeT);
+        if (u.blitzPassiveCD > 0) ch.bp = r1(u.blitzPassiveCD);
+        if (u.blitzWT > 0) ch.bw = r1(u.blitzWT);
+        if (u.blitzET > 0) ch.be = r1(u.blitzET);
+        if (u.xinPassiveCount) ch.xp2 = u.xinPassiveCount;
+        if (u.xinQLeft) ch.xq = u.xinQLeft;
+        if (u.xinET > 0) ch.xe = r1(u.xinET);
+        if (u.xinRT > 0) ch.xr = r1(u.xinRT);
+        if (u.blueBuffT > 0) ch.bb = r1(u.blueBuffT);
+        if (u.aatroxPassiveCD > 0) ch.aap = r1(u.aatroxPassiveCD);
+        if (u.aatroxQT > 0 && u.aatroxQStep) ch.aaq = u.aatroxQStep;
+        if (u.aatroxQT > 0) ch.aaqs = r1(u.aatroxQT);
+        if (u.aatroxRT > 0) ch.aar = r1(u.aatroxRT);
+        if (u.killStreak) ch.ks = u.killStreak;
+        if (u.kaynShadowArmed) ch.ksa = true;
+        if (u.voliStacks) ch.vt = Math.round(u.voliStacks);
+        if (u.voliQT > 0) ch.vq = r1(u.voliQT);
+        if (u.voliRT > 0) ch.vg = r1(u.voliRT);
+        snap.ch = ch;
       }
       units.push(snap);
     }
 
+    const kfLastId = this.killFeed.length ? this.killFeed[this.killFeed.length - 1].id : 0;
+    const kfSig = `${this.killFeed.length}:${kfLastId}`;
+    const sendKillFeed = isKeyframe || kfSig !== this.lastNetKillFeedSig;
+    this.lastNetKillFeedSig = kfSig;
+
     return {
-      seq: ++this.netSeq,
-      t: Math.round(this.t * 100) / 100,
+      seq,
+      ...(isKeyframe ? { full: true } : {}),
+      t: r2(this.t),
       nw: this.nw,
       wn: this.wn,
       score: [this.score[0], this.score[1]],
       turretsDestroyed: [this.turretsDestroyed[0], this.turretsDestroyed[1]],
       dragonEl: this.dragonEl,
       dragonTeamBuffs: [[...this.dragonTeamBuffs[0]], [...this.dragonTeamBuffs[1]]],
-      minionBannerT: Math.round(this.minionBannerT * 10) / 10,
+      minionBannerT: r1(this.minionBannerT),
       units,
-      wards: this.wards.filter(w => !w.dead).map(w => ({ x: w.pos.x, z: w.pos.z, team: w.team })),
-      shrines: this.scuttleShrineVision.map(s => ({ x: s.x, z: s.z, team: s.team, until: s.until })),
-      killFeed: this.killFeed.map(kf => ({
-        id: kf.id,
-        time: kf.time,
-        killerId: kf.killerId,
-        killerName: kf.killerName,
-        killerTeam: kf.killerTeam,
-        victimId: kf.victimId,
-        victimName: kf.victimName,
-        victimTeam: kf.victimTeam,
-        multikill: kf.multiKill,
-        firstBlood: kf.isFirstBlood,
-      })),
+      wards: this.wards.filter(w => !w.dead).map(w => ({ x: r1(w.pos.x), z: r1(w.pos.z), team: w.team })),
+      shrines: this.scuttleShrineVision.map(s => ({ x: r1(s.x), z: r1(s.z), team: s.team, until: r1(s.until) })),
+      ...(sendKillFeed
+        ? {
+            killFeed: this.killFeed.map(kf => ({
+              id: kf.id,
+              time: kf.time,
+              killerId: kf.killerId,
+              killerName: kf.killerName,
+              killerTeam: kf.killerTeam,
+              victimId: kf.victimId,
+              victimName: kf.victimName,
+              victimTeam: kf.victimTeam,
+              multikill: kf.multiKill,
+              firstBlood: kf.isFirstBlood,
+            })),
+          }
+        : {}),
       activeKillBanner: this.activeKillBanner
         ? {
             id: this.activeKillBanner.id,
@@ -19290,13 +19383,13 @@ export class GameEngine {
             firstBlood: this.activeKillBanner.isFirstBlood,
           }
         : null,
-      killBannerT: Math.round(this.killBannerT * 10) / 10,
+      killBannerT: r1(this.killBannerT),
       dragonBanner: this.dragonBanner ? { ...this.dragonBanner } : null,
-      dragonBannerT: Math.round(this.dragonBannerT * 10) / 10,
+      dragonBannerT: r1(this.dragonBannerT),
       towerBanner: this.towerBanner ? { ...this.towerBanner } : null,
-      towerBannerT: Math.round(this.towerBannerT * 10) / 10,
+      towerBannerT: r1(this.towerBannerT),
       matchEnding: this.matchEnding
-        ? { winTeam: this.matchEnding.winTeam, nexusNetId: this.matchEnding.nexusUnit.netId, t: this.matchEnding.t }
+        ? { winTeam: this.matchEnding.winTeam, nexusNetId: this.matchEnding.nexusUnit.netId, t: r2(this.matchEnding.t) }
         : null,
     };
   }
@@ -19332,7 +19425,7 @@ export class GameEngine {
     this.netWards = snap.wards || [];
     this.scuttleShrineVision = snap.shrines || [];
 
-    const toKillEntry = (k: NetMatchSnapshot['killFeed'][number]): KillFeedEntry => {
+    const toKillEntry = (k: NonNullable<NetMatchSnapshot['killFeed']>[number]): KillFeedEntry => {
       const kChamp = this.units.find(
         (u): u is Champion => u instanceof Champion && u.team === k.killerTeam && u.def.id === k.killerId,
       );
@@ -19359,7 +19452,9 @@ export class GameEngine {
       };
     };
 
-    this.killFeed = (snap.killFeed || []).map(toKillEntry);
+    if (snap.killFeed !== undefined) {
+      this.killFeed = snap.killFeed.map(toKillEntry);
+    }
     if (snap.activeKillBanner) {
       this.activeKillBanner = toKillEntry(snap.activeKillBanner);
       this.killBannerT = snap.killBannerT;
@@ -19424,6 +19519,7 @@ export class GameEngine {
         u = m;
       }
       if (!u) continue;
+      const isLocalPred = u === this.player && !this.isSpectator && u instanceof Champion;
       const wasAlive = u.alive;
       if (!u.netTargetPos) {
         u.netTargetPos = new THREE.Vector3(us.x, 0, us.z);
@@ -19438,6 +19534,7 @@ export class GameEngine {
         u.mesh.rotation.y = us.ry;
         u.netVelX = 0;
         u.netVelZ = 0;
+        if (isLocalPred && u instanceof Champion) u.moveT = null;
       } else {
         const dx = us.x - u.netTargetPos.x;
         const dz = us.z - u.netTargetPos.z;
@@ -19470,6 +19567,21 @@ export class GameEngine {
       }
       if (u instanceof Champion && us.ch) {
         const cs = us.ch;
+        if (isLocalPred) {
+          const errDist = Math.hypot(us.x - u.pos.x, us.z - u.pos.z);
+          if (
+            !us.al ||
+            (us.st ?? 0) > 0 ||
+            (us.ab ?? 0) > 0 ||
+            (us.fr ?? 0) > 0 ||
+            errDist >= 4.5 ||
+            (u.moveT !== null && !cs.mv && nowMs - this.lastMoveInputAt > 350)
+          ) {
+            u.moveT = null;
+          } else if (u.moveT !== null && errDist > 2.2) {
+            u.pos.lerp(_v4.set(us.x, 0, us.z), 0.16);
+          }
+        }
         u.lvl = cs.lvl;
         u.xp = cs.xp;
         u.sp = cs.sp;
@@ -19494,7 +19606,9 @@ export class GameEngine {
         u.dmgToChamps = cs.dc;
         u.deadT = cs.dt;
         u.recall = cs.rc;
-        u.netMoving = !!cs.mv;
+        if (!(isLocalPred && u.moveT !== null)) {
+          u.netMoving = !!cs.mv;
+        }
         const nextPet = (cs.pet ?? null) as JunglePetId | null;
         if (nextPet !== u.petId) {
           u.petId = nextPet;
@@ -19642,10 +19756,16 @@ export class GameEngine {
         }
       } else if (ev.kind === 'spell') {
         const src = this.unitByNetId.get(ev.srcId);
-        if (src instanceof Champion) SpellSystem.cast(src, ev.spellIdx, V(ev.x, 0, ev.z));
+        if (src instanceof Champion) {
+          if (src === this.player && ev.spellIdx === 0) src.moveT = null;
+          SpellSystem.cast(src, ev.spellIdx, V(ev.x, 0, ev.z));
+        }
       } else if (ev.kind === 'recall') {
         const src = this.unitByNetId.get(ev.srcId);
-        if (src instanceof Champion) this.startRecall(src);
+        if (src instanceof Champion) {
+          if (src === this.player) src.moveT = null;
+          this.startRecall(src);
+        }
       } else if (ev.kind === 'emote') {
         const src = this.unitByNetId.get(ev.srcId);
         if (src instanceof Champion) this.triggerEmote(src);

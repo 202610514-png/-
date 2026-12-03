@@ -9,6 +9,7 @@ import {
   MAX_SPECTATORS,
   type ClientToServerMsg,
   type DraftSlotState,
+  type QuickQueuePlayer,
   type RoomChatMsg,
   type RoomMode,
   type RoomPlayer,
@@ -108,6 +109,7 @@ const clientRoom = new Map<string, string>();
 const clientSocket = new Map<string, WebSocket>();
 const socketClient = new Map<WebSocket, string>();
 const clientRate = new Map<string, { moveAt: number; aimAt: number; snapAt: number }>();
+const queueWaiters = new Map<string, QuickQueuePlayer>();
 
 function sendToClient(clientId: string, msg: ServerToClientMsg) {
   const ws = clientSocket.get(clientId);
@@ -281,6 +283,129 @@ function removeClientFromRoom(clientId: string, notifySelf = true) {
   broadcastRoom(room);
 }
 
+function broadcastQueueMode(mode: RoomMode) {
+  const players = Array.from(queueWaiters.values())
+    .filter(w => w.mode === mode)
+    .sort((a, b) => a.joinedAt - b.joinedAt);
+  const now = Date.now();
+  for (const w of players) {
+    sendToClient(w.clientId, {
+      type: 'queue:state',
+      state: {
+        queued: true,
+        mode,
+        players,
+        elapsedSec: Math.max(0, Math.floor((now - w.joinedAt) / 1000)),
+        statusText:
+          players.length >= 2
+            ? `${players.length}명 매칭됨 · 곧 전용 서버 방이 열립니다`
+            : '전용 서버 대기열에서 다른 플레이어를 찾는 중…',
+      },
+    });
+  }
+}
+
+function leaveServerQueue(clientId: string, notifySelf = true) {
+  const existing = queueWaiters.get(clientId);
+  if (!existing) return;
+  queueWaiters.delete(clientId);
+  if (notifySelf) {
+    sendToClient(clientId, {
+      type: 'queue:state',
+      state: {
+        queued: false,
+        mode: existing.mode,
+        players: [],
+        elapsedSec: 0,
+        statusText: '',
+      },
+    });
+  }
+  broadcastQueueMode(existing.mode);
+}
+
+function createMatchedServerRoom(mode: RoomMode, batch: QuickQueuePlayer[]) {
+  if (batch.length === 0) return;
+  let roomId = genRoomCode();
+  while (rooms.has(roomId)) roomId = genRoomCode();
+
+  const roleOrder = [1, 2, 0, 3, 4];
+  const takenBlue = new Set<number>();
+  const takenRed = new Set<number>();
+  const players: RoomPlayer[] = [];
+
+  batch.forEach((entry, idx) => {
+    queueWaiters.delete(entry.clientId);
+    removeClientFromRoom(entry.clientId, false);
+    const team: 0 | 1 = mode === 'coop' ? 0 : idx % 2 === 0 ? 0 : 1;
+    const taken = team === 0 ? takenBlue : takenRed;
+    let roleIdx = entry.roleIdx;
+    if (taken.has(roleIdx) || roleIdx < 0 || roleIdx > 4) {
+      roleIdx = roleOrder.find(r => !taken.has(r)) ?? 0;
+    }
+    taken.add(roleIdx);
+    players.push({
+      clientId: entry.clientId,
+      name: entry.name,
+      team,
+      roleIdx,
+      ready: idx === 0,
+      connected: Boolean(clientSocket.get(entry.clientId)?.readyState === WebSocket.OPEN),
+    });
+    clientRoom.set(entry.clientId, roomId);
+  });
+
+  const room: InternalRoom = {
+    state: {
+      roomId,
+      hostId: players[0].clientId,
+      mode,
+      fillAi: true,
+      phase: 'lobby',
+      players,
+      draftSlots: null,
+      draftPhase: 0,
+      finalPrep: false,
+      timer: 0,
+      loadProgress: 0,
+      dragonEl: 'infernal',
+      chat: [],
+      matchSeq: 0,
+    },
+    chatSeq: 0,
+    loadStartAt: 0,
+    aiPickCooldown: 1,
+    lastEmptyAt: null,
+  };
+  pushChat(room, `전용 서버 멀티 큐 매칭 완료 (${players.length}명)!`, undefined, true);
+  rooms.set(roomId, room);
+  for (const p of players) {
+    sendToClient(p.clientId, {
+      type: 'queue:state',
+      state: { queued: false, mode, players: [], elapsedSec: 0, statusText: '' },
+    });
+  }
+  broadcastRoom(room);
+  broadcastQueueMode(mode);
+}
+
+function stepServerQueues(now = Date.now()) {
+  for (const mode of ['coop', 'custom'] as RoomMode[]) {
+    const list = Array.from(queueWaiters.values())
+      .filter(w => w.mode === mode)
+      .sort((a, b) => a.joinedAt - b.joinedAt);
+    if (list.length === 0) continue;
+    const cap = mode === 'coop' ? 5 : 10;
+    const batch = list.slice(0, cap);
+    const oldestWaitMs = now - batch[0].joinedAt;
+    if (batch.length >= cap || (batch.length >= 2 && oldestWaitMs >= 2000)) {
+      createMatchedServerRoom(mode, batch);
+    } else {
+      broadcastQueueMode(mode);
+    }
+  }
+}
+
 // 1-second server tick for Draft timers, AI picks, Loading screen & stale room cleanup
 setInterval(() => {
   const now = Date.now();
@@ -361,14 +486,21 @@ setInterval(() => {
       broadcastRoom(room);
     }
   }
+  stepServerQueues(now);
 }, 500);
 
 async function startServer() {
   const app = express();
   app.use(express.json());
+  app.use('/api', (_req, res, next) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    next();
+  });
 
   app.get('/api/health', (_req, res) => {
-    res.json({ ok: true, rooms: rooms.size, maxPlayersPerRoom: MAX_ROOM_PLAYERS });
+    res.json({ ok: true, ws: true, rooms: rooms.size, maxPlayersPerRoom: MAX_ROOM_PLAYERS });
   });
 
   app.get('/api/config', (req, res) => {
@@ -495,6 +627,7 @@ async function startServer() {
       if (!cid) return;
 
       if (msg.type === 'room:create') {
+        leaveServerQueue(cid, true);
         removeClientFromRoom(cid, false);
         const requested = msg.roomId ? msg.roomId.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '').slice(0, 12) : '';
         let roomId = requested.length >= 3 ? requested : genRoomCode();
@@ -548,6 +681,7 @@ async function startServer() {
       }
 
       if (msg.type === 'room:join') {
+        leaveServerQueue(cid, true);
         const targetId = msg.roomId.trim().toUpperCase();
         const room = rooms.get(targetId);
         if (!room) {
@@ -627,6 +761,40 @@ async function startServer() {
 
       if (msg.type === 'room:leave') {
         removeClientFromRoom(cid, true);
+        return;
+      }
+
+      if (msg.type === 'queue:join') {
+        removeClientFromRoom(cid, false);
+        leaveServerQueue(cid, false);
+        const mode: RoomMode = msg.mode === 'custom' ? 'custom' : 'coop';
+        const roleIdx = Math.max(0, Math.min(4, msg.roleIdx ?? 1));
+        const name = (msg.name || '소환사').trim().slice(0, 16) || '소환사';
+        queueWaiters.set(cid, {
+          clientId: cid,
+          name,
+          mode,
+          roleIdx,
+          joinedAt: Date.now(),
+        });
+        broadcastQueueMode(mode);
+        return;
+      }
+
+      if (msg.type === 'queue:leave') {
+        leaveServerQueue(cid, true);
+        return;
+      }
+
+      if (msg.type === 'queue:startNow') {
+        const me = queueWaiters.get(cid);
+        if (!me) return;
+        const list = Array.from(queueWaiters.values())
+          .filter(w => w.mode === me.mode)
+          .sort((a, b) => a.joinedAt - b.joinedAt);
+        const cap = me.mode === 'coop' ? 5 : 10;
+        const batch = list.slice(0, cap);
+        createMatchedServerRoom(me.mode, batch.length ? batch : [me]);
         return;
       }
 
@@ -859,10 +1027,10 @@ async function startServer() {
           clientRate.set(cid, rl);
         }
         if (msg.input.kind === 'move') {
-          if (nowMs - rl.moveAt < 35) return;
+          if (nowMs - rl.moveAt < 30) return;
           rl.moveAt = nowMs;
         } else if (msg.input.kind === 'skillChargeAim') {
-          if (nowMs - rl.aimAt < 40) return;
+          if (nowMs - rl.aimAt < 35) return;
           rl.aimAt = nowMs;
         }
         const slotKey = `${player.team}_${player.roleIdx}`;
@@ -885,7 +1053,7 @@ async function startServer() {
           rl = { moveAt: 0, aimAt: 0, snapAt: 0 };
           clientRate.set(cid, rl);
         }
-        if (nowMs - rl.snapAt < 40) return;
+        if (nowMs - rl.snapAt < 35) return;
         rl.snapAt = nowMs;
         const payload = JSON.stringify({ type: 'game:snapshot', snap: msg.snap });
         for (const p of room.state.players) {
@@ -934,6 +1102,7 @@ async function startServer() {
         clientSocket.delete(cid);
         clientRate.delete(cid);
       }
+      leaveServerQueue(cid, false);
       const rId = clientRoom.get(cid);
       if (!rId) return;
       const room = rooms.get(rId);

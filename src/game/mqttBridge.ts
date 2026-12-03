@@ -70,11 +70,51 @@ function buildUnsubscribePacket(packetId: number, topic: string): Uint8Array<Arr
   return concatBytes(new Uint8Array([0xa2]), remLen, varHeader, payload);
 }
 
-function buildPublishPacket(topic: string, payloadStr: string): Uint8Array<ArrayBuffer> {
+function buildPublishPacketBytes(topic: string, payload: Uint8Array): Uint8Array<ArrayBuffer> {
   const varHeader = encodeUtf8String(topic);
-  const payload = textEncoder.encode(payloadStr);
   const remLen = encodeRemainingLength(varHeader.length + payload.length);
   return concatBytes(new Uint8Array([0x30]), remLen, varHeader, payload);
+}
+
+const COMPRESS_MAGIC = 0x01;
+
+async function encodeWirePayload(encodedJson: string): Promise<Uint8Array<ArrayBuffer>> {
+  const raw = textEncoder.encode(encodedJson);
+  const outRaw = new Uint8Array(new ArrayBuffer(raw.length));
+  outRaw.set(raw);
+  if (raw.length < 360 || typeof CompressionStream === 'undefined') {
+    return outRaw;
+  }
+  try {
+    const cs = new CompressionStream('deflate-raw');
+    const writer = cs.writable.getWriter();
+    void writer.write(outRaw);
+    void writer.close();
+    const compressedBuf = await new Response(cs.readable).arrayBuffer();
+    if (compressedBuf.byteLength + 1 < raw.length) {
+      const packed = new Uint8Array(new ArrayBuffer(1 + compressedBuf.byteLength));
+      packed[0] = COMPRESS_MAGIC;
+      packed.set(new Uint8Array(compressedBuf), 1);
+      return packed;
+    }
+  } catch {
+    // fallback to uncompressed UTF-8 JSON
+  }
+  return outRaw;
+}
+
+async function decodeWirePayload(payload: Uint8Array): Promise<string> {
+  if (payload.length > 1 && payload[0] === COMPRESS_MAGIC && typeof DecompressionStream !== 'undefined') {
+    const body = new Uint8Array(new ArrayBuffer(payload.length - 1));
+    body.set(payload.subarray(1));
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    void writer.write(body);
+    void writer.close();
+    const rawBuf = await new Response(ds.readable).arrayBuffer();
+    return textDecoder.decode(rawBuf);
+  }
+  return textDecoder.decode(payload);
 }
 
 function buildPingReqPacket(): Uint8Array<ArrayBuffer> {
@@ -103,6 +143,9 @@ class BrokerConnection {
   private pingTimer: number | null = null;
   private rxBuf = new Uint8Array(0);
   private packetSeq = 1;
+  private connectSentAt = 0;
+  private pingSentAt = 0;
+  connectRttMs = 9999;
   private getTopics: () => string[];
   private onEnvelope: (topic: string, env: MqttEnvelope) => void;
   private onStateChange: () => void;
@@ -154,10 +197,10 @@ class BrokerConnection {
     }
   }
 
-  publish(topic: string, encodedEnvelope: string): boolean {
+  publishBytes(topic: string, payloadBytes: Uint8Array): boolean {
     if (!this.isReady() || !this.ws) return false;
     try {
-      this.ws.send(buildPublishPacket(topic, encodedEnvelope));
+      this.ws.send(buildPublishPacketBytes(topic, payloadBytes));
       return true;
     } catch {
       return false;
@@ -228,6 +271,7 @@ class BrokerConnection {
       if (this.disposed || this.ws !== ws) return;
       const clientId = `ar_${Math.random().toString(36).slice(2, 10)}${Date.now().toString(36).slice(-4)}`;
       try {
+        this.connectSentAt = performance.now();
         ws.send(buildConnectPacket(clientId, 25));
       } catch {
         try {
@@ -242,7 +286,7 @@ class BrokerConnection {
       if (this.disposed || this.ws !== ws) return;
       if (!(evt.data instanceof ArrayBuffer)) return;
       const chunk = new Uint8Array(evt.data);
-      this.rxBuf = concatBytes(this.rxBuf, chunk);
+      this.rxBuf = this.rxBuf.length === 0 ? chunk : concatBytes(this.rxBuf, chunk);
       this.drainPackets(connectGuard);
     };
 
@@ -315,17 +359,19 @@ class BrokerConnection {
           return;
         }
         this.connacked = true;
+        this.connectRttMs = Math.max(1, Math.round(performance.now() - this.connectSentAt));
         this.retryMs = 1500;
         if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
         this.pingTimer = window.setInterval(() => {
           if (this.isReady() && this.ws) {
             try {
+              this.pingSentAt = performance.now();
               this.ws.send(buildPingReqPacket());
             } catch {
               // ignore
             }
           }
-        }, 18000);
+        }, 10000);
         for (const topic of this.getTopics()) {
           this.subscribeTopic(topic);
         }
@@ -333,6 +379,10 @@ class BrokerConnection {
       } else if (pktType === 3) {
         // PUBLISH
         this.handlePublish(fixedHeader, body);
+      } else if (pktType === 13 && this.pingSentAt > 0) {
+        // PINGRESP
+        this.connectRttMs = Math.max(1, Math.round(performance.now() - this.pingSentAt));
+        this.pingSentAt = 0;
       }
     }
   }
@@ -348,15 +398,19 @@ class BrokerConnection {
       offset += 2; // skip packet identifier
     }
     if (offset > body.length) return;
-    const payloadStr = textDecoder.decode(body.subarray(offset));
-    try {
-      const parsed = JSON.parse(payloadStr) as Partial<MqttEnvelope>;
-      if (parsed && typeof parsed.s === 'string' && typeof parsed.id === 'string' && 'd' in parsed) {
-        this.onEnvelope(topic, parsed as MqttEnvelope);
-      }
-    } catch {
-      // ignore malformed JSON
-    }
+    const payloadBytes = new Uint8Array(new ArrayBuffer(body.length - offset));
+    payloadBytes.set(body.subarray(offset));
+    void decodeWirePayload(payloadBytes)
+      .then(payloadStr => {
+        if (this.disposed) return;
+        const parsed = JSON.parse(payloadStr) as Partial<MqttEnvelope>;
+        if (parsed && typeof parsed.s === 'string' && typeof parsed.id === 'string' && 'd' in parsed) {
+          this.onEnvelope(topic, parsed as MqttEnvelope);
+        }
+      })
+      .catch(() => {
+        // ignore malformed or corrupt packets
+      });
   }
 }
 
@@ -476,14 +530,50 @@ export class MqttTopicHub {
     };
   }
 
+  private getFastestReadyBroker(): BrokerConnection | null {
+    let best: BrokerConnection | null = null;
+    for (const b of this.brokers) {
+      if (!b.isReady()) continue;
+      if (!best || b.connectRttMs < best.connectRttMs) {
+        best = b;
+      }
+    }
+    return best;
+  }
+
+  /** Reliable fan-out publish across all ready brokers (control / discovery / events). */
   publish(topic: string, data: unknown, customMsgId?: string): boolean {
+    if (this.getConnectedBrokerCount() === 0) return false;
     const id = customMsgId ?? `${this.selfClientId}_${++this.seq}`;
     const encoded = JSON.stringify({ s: this.selfClientId, id, d: data } satisfies MqttEnvelope);
-    let sent = false;
-    for (const b of this.brokers) {
-      if (b.publish(topic, encoded)) sent = true;
+    if (encoded.length < 360 || typeof CompressionStream === 'undefined') {
+      const raw = textEncoder.encode(encoded);
+      let sent = false;
+      for (const b of this.brokers) {
+        if (b.publishBytes(topic, raw)) sent = true;
+      }
+      return sent;
     }
-    return sent;
+    void encodeWirePayload(encoded).then(bytes => {
+      for (const b of this.brokers) b.publishBytes(topic, bytes);
+    });
+    return true;
+  }
+
+  /** Low-latency single-broker publish for high-frequency streams (snapshots / inputs). */
+  publishFast(topic: string, data: unknown): boolean {
+    const broker = this.getFastestReadyBroker();
+    if (!broker) return false;
+    const id = `${this.selfClientId}_${++this.seq}`;
+    const encoded = JSON.stringify({ s: this.selfClientId, id, d: data } satisfies MqttEnvelope);
+    if (encoded.length < 360 || typeof CompressionStream === 'undefined') {
+      return broker.publishBytes(topic, textEncoder.encode(encoded));
+    }
+    void encodeWirePayload(encoded).then(bytes => {
+      const target = this.getFastestReadyBroker() ?? broker;
+      target.publishBytes(topic, bytes);
+    });
+    return true;
   }
 
   dispose() {
