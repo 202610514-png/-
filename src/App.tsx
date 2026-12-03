@@ -51,6 +51,7 @@ import {
   getRoomCodeFromUrl,
   MAX_SPECTATORS,
   NetConnectionStatus,
+  NetTransportInfo,
   syncRoomCodeToUrl,
 } from './game/netClient';
 
@@ -421,6 +422,14 @@ export default function App() {
   const [roomState, setRoomState] = useState<RoomState | null>(null);
   const [roomError, setRoomError] = useState('');
   const [peerCount, setPeerCount] = useState(0);
+  const [transportInfo, setTransportInfo] = useState<NetTransportInfo>({
+    nostrRelays: 0,
+    mqttBrokers: 0,
+    webrtcPeers: 0,
+    relayPeers: 0,
+    mode: 'connecting',
+    joiningRoomId: null,
+  });
   const [quickQueue, setQuickQueue] = useState<QuickQueueState>({
     queued: false,
     mode: 'coop',
@@ -948,6 +957,9 @@ export default function App() {
       },
       onPeerCountChange: count => {
         setPeerCount(count);
+      },
+      onTransportInfo: info => {
+        setTransportInfo(info);
       },
       onQuickQueueChange: q => {
         setQuickQueue(q);
@@ -3735,22 +3747,40 @@ export default function App() {
                         }
                       >
                         {wsConnected
-                          ? 'Trystero P2P 네트워크 준비됨 (Vercel 서버리스 WebRTC)'
+                          ? 'P2P · 릴레이 네트워크 준비됨 (WebRTC + WSS)'
                           : netStatus === 'reconnecting'
-                            ? 'P2P 재연결 시도 중…'
+                            ? '네트워크 재연결 시도 중…'
                             : netStatus === 'disconnected'
                               ? '네트워크 오프라인'
-                              : 'P2P 시그널링 연결 중…'}
+                              : '네트워크 연결 중…'}
                       </span>
                     </div>
                   </div>
 
                   <div className="border border-[#23394d] bg-[#06121ee6] px-4 py-2 text-xs text-[#cbd5e1] leading-relaxed">
-                    <span className="font-bold text-[#7dd3fc]">서버리스 멀티플레이 (Trystero WebRTC):</span>{' '}
+                    <span className="font-bold text-[#7dd3fc]">서버리스 멀티플레이 (WebRTC P2P + WSS 릴레이):</span>{' '}
                     Vercel 배포 링크·공유 주소·로컬 HTML 어디서든 <b className="text-[#f0e6d2]">빠른 멀티 큐</b>로 자동 매칭하거나,{' '}
                     <b className="text-[#f0e6d2]">방 코드</b>로 입장해 <b className="text-[#60a5fa]">블루</b> ·{' '}
                     <b className="text-[#f87171]">레드</b> · <b className="text-[#c084fc]">관전</b> 중 원하는 자리를 고르세요.
                   </div>
+
+                  {transportInfo.joiningRoomId && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 border border-[#38bdf8]/60 bg-[#082436] px-4 py-2 text-xs text-[#bae6fd]">
+                      <div className="flex items-center gap-2">
+                        <span className="h-2 w-2 animate-pulse rounded-full bg-[#38bdf8]" />
+                        <span>
+                          방 코드 <b className="text-[#f0e6d2]">{transportInfo.joiningRoomId}</b> 에 연결하는 중입니다…
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => netClientRef.current?.cancelJoinRoom()}
+                        className="border border-[#f87171]/60 bg-[#2b0f14] px-2.5 py-1 text-[11px] font-bold text-[#fecaca] hover:bg-[#45141c] cursor-pointer"
+                      >
+                        입장 취소
+                      </button>
+                    </div>
+                  )}
 
                   {/* Open-Source Trystero Multi-Queue Panel */}
                   <div className="border border-[#0e8aa6]/60 bg-[#061724f0] p-4">
@@ -4060,10 +4090,10 @@ export default function App() {
                           </div>
                           <button
                             type="submit"
-                            disabled={!joinCodeInput.trim()}
+                            disabled={!joinCodeInput.trim() || Boolean(transportInfo.joiningRoomId)}
                             className="h-11 w-full border-2 border-[#c8aa6e] bg-gradient-to-r from-[#2b2311] to-[#17140a] text-sm font-bold text-[#f0e6d2] hover:brightness-115 disabled:opacity-50 cursor-pointer"
                           >
-                            방 입장하기
+                            {transportInfo.joiningRoomId ? '방 연결 중…' : '방 입장하기'}
                           </button>
                         </form>
                       </div>
@@ -4113,7 +4143,7 @@ export default function App() {
                         {copiedInvite ? '✓ 복사됨!' : '링크 복사'}
                       </button>
                       <span className="border border-[#10b981]/50 bg-[#052e22] px-2 py-1 text-[11px] font-semibold text-[#6ee7b7] tabular-nums">
-                        P2P 연결 {peerCount}명
+                        접속 인원 {peerCount}명{peerCount > 0 ? ` (${transportInfo.mode === 'webrtc' ? '직접 P2P' : transportInfo.mode === 'hybrid' ? 'P2P+릴레이' : '릴레이'})` : ''}
                       </span>
                     </div>
 
